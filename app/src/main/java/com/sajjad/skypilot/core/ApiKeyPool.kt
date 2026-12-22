@@ -1,9 +1,15 @@
 package com.sajjad.skypilot.core
 
 import android.content.Context
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class ApiProvider(val id: String, val displayName: String, val defaultBaseUrl: String, val defaultModel: String) {
     GOOGLE_AI(
@@ -16,7 +22,7 @@ enum class ApiProvider(val id: String, val displayName: String, val defaultBaseU
         id = "openrouter",
         displayName = "OpenRouter",
         defaultBaseUrl = "https://openrouter.ai/api/v1/chat/completions",
-        defaultModel = "google/gemini-2.0-flash-001"
+        defaultModel = "google/gemini-2.0-flash-exp:free"
     ),
     GROQ(
         id = "groq",
@@ -38,6 +44,38 @@ enum class ApiProvider(val id: String, val displayName: String, val defaultBaseU
     }
 }
 
+data class DiscoveredModel(
+    val id: String,
+    val displayName: String = id,
+    val isFree: Boolean = false,
+    val supportsVision: Boolean = false,
+    val score: Int = 0
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("displayName", displayName)
+        put("isFree", isFree)
+        put("supportsVision", supportsVision)
+        put("score", score)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): DiscoveredModel = DiscoveredModel(
+            id = obj.optString("id", ""),
+            displayName = obj.optString("displayName", obj.optString("id", "")),
+            isFree = obj.optBoolean("isFree", false),
+            supportsVision = obj.optBoolean("supportsVision", false),
+            score = obj.optInt("score", 0)
+        )
+    }
+}
+
+data class KeyModelCandidate(
+    val key: ApiKeyEntry,
+    val modelId: String,
+    val supportsVision: Boolean
+)
+
 data class ApiKeyEntry(
     val id: String = UUID.randomUUID().toString(),
     val label: String,
@@ -49,7 +87,8 @@ data class ApiKeyEntry(
     val successCount: Int = 0,
     val failCount: Int = 0,
     val cooldownUntilMs: Long = 0L,
-    val lastError: String = ""
+    val lastError: String = "",
+    val fallbackModels: List<DiscoveredModel> = emptyList()
 ) {
     fun isHealthy(nowMs: Long = System.currentTimeMillis()): Boolean {
         return apiKey.isNotBlank() && nowMs >= cooldownUntilMs
@@ -72,11 +111,23 @@ data class ApiKeyEntry(
         put("failCount", failCount)
         put("cooldownUntilMs", cooldownUntilMs)
         put("lastError", lastError)
+        put("fallbackModels", JSONArray().apply {
+            fallbackModels.forEach { put(it.toJson()) }
+        })
     }
 
     companion object {
         fun fromJson(obj: JSONObject): ApiKeyEntry {
             val provider = ApiProvider.fromId(obj.optString("provider", ApiProvider.OPENROUTER.id))
+            val fallbacks = mutableListOf<DiscoveredModel>()
+            val arr = obj.optJSONArray("fallbackModels")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val parsed = DiscoveredModel.fromJson(m)
+                    if (parsed.id.isNotBlank()) fallbacks.add(parsed)
+                }
+            }
             return ApiKeyEntry(
                 id = obj.optString("id", UUID.randomUUID().toString()),
                 label = obj.optString("label", provider.displayName),
@@ -88,7 +139,8 @@ data class ApiKeyEntry(
                 successCount = obj.optInt("successCount", 0),
                 failCount = obj.optInt("failCount", 0),
                 cooldownUntilMs = obj.optLong("cooldownUntilMs", 0L),
-                lastError = obj.optString("lastError", "")
+                lastError = obj.optString("lastError", ""),
+                fallbackModels = fallbacks
             )
         }
     }
@@ -163,7 +215,8 @@ class ApiKeyPool(
         provider: ApiProvider,
         apiKey: String,
         model: String = provider.defaultModel,
-        baseUrl: String = provider.defaultBaseUrl
+        baseUrl: String = provider.defaultBaseUrl,
+        fallbackModels: List<DiscoveredModel> = emptyList()
     ): ApiKeyEntry {
         val cleanKey = apiKey.trim()
         val entry = ApiKeyEntry(
@@ -171,7 +224,8 @@ class ApiKeyPool(
             provider = provider,
             apiKey = cleanKey,
             model = model.trim().ifBlank { provider.defaultModel },
-            baseUrl = baseUrl.trim().ifBlank { provider.defaultBaseUrl }
+            baseUrl = baseUrl.trim().ifBlank { provider.defaultBaseUrl },
+            fallbackModels = fallbackModels
         )
         synchronized(lock) {
             entries.add(entry)
@@ -197,11 +251,46 @@ class ApiKeyPool(
         }
     }
 
-    /**
-     * Returns an ordered failover chain: healthy keys first sorted by lowest rolling latency
-     * (keys with recorded latency beat unmeasured keys only when healthy, ties keep insertion order),
-     * followed by cooling-down keys sorted by soonest recovery time if every key is in cooldown.
-     */
+    fun updateDiscoveredModels(id: String, models: List<DiscoveredModel>, autoPickBest: Boolean = false) {
+        synchronized(lock) {
+            val idx = entries.indexOfFirst { it.id == id }
+            if (idx < 0) return
+            val old = entries[idx]
+            val best = models.firstOrNull()
+            entries[idx] = old.copy(
+                fallbackModels = models.take(12),
+                model = if (autoPickBest && best != null) best.id else old.model
+            )
+            persistLocked()
+        }
+    }
+
+    fun rotateModelForKey(id: String, preferVision: Boolean = false): String? {
+        synchronized(lock) {
+            val idx = entries.indexOfFirst { it.id == id }
+            if (idx < 0) return null
+            val old = entries[idx]
+            val pool = old.fallbackModels
+            if (pool.isEmpty()) return null
+
+            val ordered = if (preferVision) {
+                pool.sortedByDescending { if (it.supportsVision) 1000 + it.score else it.score }
+            } else {
+                pool
+            }
+            val currentIdx = ordered.indexOfFirst { it.id == old.model }
+            val next = if (currentIdx < 0 || currentIdx + 1 >= ordered.size) {
+                ordered[0]
+            } else {
+                ordered[currentIdx + 1]
+            }
+            if (next.id == old.model && ordered.size == 1) return null
+            entries[idx] = old.copy(model = next.id, cooldownUntilMs = 0L)
+            persistLocked()
+            return next.id
+        }
+    }
+
     fun getRoutingChain(): List<ApiKeyEntry> {
         val now = clock()
         return synchronized(lock) {
@@ -215,6 +304,37 @@ class ApiKeyPool(
             )
             val cooling = nonEmpty.filterNot { it.isHealthy(now) }.sortedBy { it.cooldownUntilMs }
             healthy + cooling
+        }
+    }
+
+    /**
+     * Builds an ordered failover list of (key, modelId) pairs across BOTH saved keys
+     * and discovered free models. When [preferVision] is true, vision-capable models
+     * are prioritized first.
+     */
+    fun getRoutingCandidates(preferVision: Boolean = false): List<KeyModelCandidate> {
+        val chain = getRoutingChain()
+        val candidates = mutableListOf<KeyModelCandidate>()
+        for (key in chain) {
+            val discoveredMatch = key.fallbackModels.firstOrNull { it.id == key.model }
+            val primaryVision = discoveredMatch?.supportsVision ?: isLikelyVisionModel(key.model)
+            val perKey = mutableListOf<KeyModelCandidate>()
+            perKey.add(KeyModelCandidate(key = key, modelId = key.model, supportsVision = primaryVision))
+            for (fb in key.fallbackModels) {
+                if (fb.id != key.model) {
+                    perKey.add(KeyModelCandidate(key = key, modelId = fb.id, supportsVision = fb.supportsVision))
+                }
+            }
+            if (preferVision) {
+                candidates.addAll(perKey.sortedByDescending { if (it.supportsVision) 1 else 0 })
+            } else {
+                candidates.addAll(perKey)
+            }
+        }
+        return if (preferVision) {
+            candidates.sortedByDescending { if (it.supportsVision) 1 else 0 }
+        } else {
+            candidates
         }
     }
 
@@ -266,7 +386,70 @@ class ApiKeyPool(
         }
     }
 
+    suspend fun <T> raceTopTwo(
+        hedgeDelayMs: Long = DEFAULT_HEDGE_DELAY_MS,
+        block: suspend (ApiKeyEntry) -> T
+    ): T {
+        val chain = getRoutingChain()
+        if (chain.isEmpty()) {
+            throw IllegalStateException("No API keys configured. Add a key in the Setup tab.")
+        }
+        if (chain.size == 1) {
+            return block(chain[0])
+        }
+
+        val primary = chain[0]
+        val secondary = chain[1]
+        return coroutineScope {
+            val winner = CompletableDeferred<T>()
+            val remaining = AtomicInteger(2)
+            val errors = mutableListOf<Throwable>()
+            val errLock = Any()
+
+            val primaryJob = launch(Dispatchers.IO) {
+                try {
+                    val result = block(primary)
+                    winner.complete(result)
+                } catch (e: Throwable) {
+                    synchronized(errLock) { errors.add(e) }
+                    if (remaining.decrementAndGet() == 0 && !winner.isCompleted) {
+                        winner.completeExceptionally(e)
+                    }
+                }
+            }
+
+            val secondaryJob = launch(Dispatchers.IO) {
+                delay(hedgeDelayMs.coerceAtLeast(0L))
+                if (winner.isCompleted) return@launch
+                try {
+                    val result = block(secondary)
+                    winner.complete(result)
+                } catch (e: Throwable) {
+                    synchronized(errLock) { errors.add(e) }
+                    if (remaining.decrementAndGet() == 0 && !winner.isCompleted) {
+                        val firstErr = synchronized(errLock) { errors.firstOrNull() } ?: e
+                        winner.completeExceptionally(firstErr)
+                    }
+                }
+            }
+
+            try {
+                winner.await()
+            } finally {
+                primaryJob.cancel()
+                secondaryJob.cancel()
+            }
+        }
+    }
+
     companion object {
+        const val DEFAULT_HEDGE_DELAY_MS = 1200L
+
+        fun isLikelyVisionModel(modelId: String): Boolean {
+            val lower = modelId.lowercase()
+            return listOf("gemini", "vision", "vl", "gpt-4o", "claude-3", "pixtral", "llava").any { lower.contains(it) }
+        }
+
         fun fromContext(context: Context): ApiKeyPool = ApiKeyPool(SharedPrefsKeyPoolStorage(context))
         fun inMemory(clock: () -> Long = { System.currentTimeMillis() }): ApiKeyPool =
             ApiKeyPool(InMemoryKeyPoolStorage(), clock)

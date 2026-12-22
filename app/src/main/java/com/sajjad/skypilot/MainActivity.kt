@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,18 +36,22 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -64,6 +69,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -89,13 +96,21 @@ import com.sajjad.skypilot.core.AgentLoop
 import com.sajjad.skypilot.core.ApiKeyEntry
 import com.sajjad.skypilot.core.ApiKeyPool
 import com.sajjad.skypilot.core.ApiProvider
+import com.sajjad.skypilot.core.DiscoveredModel
 import com.sajjad.skypilot.core.LiveVoiceEngine
 import com.sajjad.skypilot.core.MemoryItem
 import com.sajjad.skypilot.core.MemoryStore
 import com.sajjad.skypilot.core.ScreenAgentService
+import com.sajjad.skypilot.core.SfxEngine
 import com.sajjad.skypilot.core.SpecialistStatus
 import com.sajjad.skypilot.core.StepLog
+import com.sajjad.skypilot.core.WakeOnLan
+import com.sajjad.skypilot.core.WolPcProfile
 import com.sajjad.skypilot.ui.FloatingHudController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val BgSlate = Color(0xFF0A0F1A)
 private val SurfaceSlate = Color(0xFF111827)
@@ -124,6 +139,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var keyPool: ApiKeyPool
     private lateinit var memoryStore: MemoryStore
+    private lateinit var sfxEngine: SfxEngine
     private lateinit var hudController: FloatingHudController
     private lateinit var agentClient: AgentClient
     private lateinit var agentLoop: AgentLoop
@@ -135,6 +151,9 @@ class MainActivity : ComponentActivity() {
     private val accessibilityConnected = mutableStateOf(false)
     private val keysState = mutableStateOf<List<ApiKeyEntry>>(emptyList())
     private val memoryState = mutableStateOf<List<MemoryItem>>(emptyList())
+    private val wolProfileState = mutableStateOf(WolPcProfile())
+    private val discoveredModelsState = mutableStateOf<List<DiscoveredModel>>(emptyList())
+    private val discoveryStatusState = mutableStateOf("")
 
     private val requestMicLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -156,11 +175,20 @@ class MainActivity : ComponentActivity() {
 
         keyPool = ApiKeyPool.fromContext(this)
         memoryStore = MemoryStore.fromContext(this)
-        hudController = FloatingHudController(this) {
-            agentLoop.stop("Stopped by user")
-            voiceEngine.stopListening()
-            voiceEngine.stopSpeaking()
-        }
+        sfxEngine = SfxEngine(isMuted = false)
+        hudController = FloatingHudController(
+            context = this,
+            onTapStop = {
+                agentLoop.stop("Stopped by user")
+                voiceEngine.stopListening()
+                voiceEngine.stopSpeaking()
+            },
+            onFollowUp = { _ ->
+                if (micPermissionGranted.value) {
+                    voiceEngine.startListening()
+                }
+            }
+        )
         agentClient = AgentClient(keyPool)
         agentLoop = AgentLoop(
             context = this,
@@ -168,12 +196,13 @@ class MainActivity : ComponentActivity() {
             agentClient = agentClient,
             memoryStore = memoryStore,
             hudController = hudController,
+            sfxEngine = sfxEngine,
             onSpeak = { text -> voiceEngine.speak(text) }
         )
         voiceEngine = LiveVoiceEngine(
             context = this,
             onTranscriptReady = { transcript ->
-                hudController.showPill(transcript, "RUN", true)
+                hudController.showPill(transcript, "RUN", true, 1)
                 agentLoop.runGoal(transcript)
             },
             onBargeIn = {
@@ -222,6 +251,7 @@ class MainActivity : ComponentActivity() {
         accessibilityConnected.value = ScreenAgentService.isConnected()
         keysState.value = keyPool.listKeys()
         memoryState.value = memoryStore.list()
+        wolProfileState.value = WakeOnLan.loadProfile(this)
     }
 
     private fun toggleVoiceOrStop() {
@@ -235,9 +265,50 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (micPermissionGranted.value) {
+            sfxEngine.playWake()
             voiceEngine.startListening()
         } else {
             requestMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun searchModels(
+        provider: ApiProvider,
+        apiKey: String,
+        baseUrl: String,
+        autoPick: Boolean,
+        onPicked: (String) -> Unit
+    ) {
+        discoveryStatusState.value = "Searching ${provider.displayName}..."
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val found = agentClient.discoverFreeModels(provider, apiKey, baseUrl)
+                withContext(Dispatchers.Main) {
+                    discoveredModelsState.value = found
+                    if (found.isEmpty()) {
+                        discoveryStatusState.value = "No matching models found."
+                    } else {
+                        val best = found.first()
+                        val visionTag = if (best.supportsVision) "Vision" else "Text"
+                        discoveryStatusState.value = "Found ${found.size} models · Best: ${best.id} ($visionTag)"
+                        if (autoPick) {
+                            onPicked(best.id)
+                            // Also update existing keys for this provider so auto-rotation uses the fresh list
+                            keyPool.listKeys().filter { it.provider == provider }.forEach { k ->
+                                keyPool.updateDiscoveredModels(k.id, found, autoPickBest = true)
+                            }
+                            keysState.value = keyPool.listKeys()
+                            sfxEngine.playDone()
+                            Toast.makeText(this@MainActivity, "Picked ${best.id}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    discoveryStatusState.value = "Discovery failed: ${e.message?.take(80) ?: "error"}"
+                    sfxEngine.playError()
+                }
+            }
         }
     }
 
@@ -304,6 +375,17 @@ class MainActivity : ComponentActivity() {
                         steps = steps,
                         onToggleOrb = { toggleVoiceOrStop() },
                         onToggleSilent = { agentLoop.setSilentMode(!silentMode) },
+                        onPreviewSpotlight = {
+                            if (overlayGranted.value) {
+                                sfxEngine.playDone()
+                                hudController.showSpotlightAnswer(
+                                    "SkyPilot v2.1 Preview",
+                                    "Pixel Vision + Free-Model Auto-Discovery ready over any app. Supports Copy, Follow-Up, and RTL Persian text."
+                                )
+                            } else {
+                                Toast.makeText(this@MainActivity, "Enable Overlay permission in Setup first", Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         onSubmitGoal = { text ->
                             agentLoop.runGoal(text)
                             keysState.value = keyPool.listKeys()
@@ -319,8 +401,37 @@ class MainActivity : ComponentActivity() {
                         overlayOk = overlayGranted.value,
                         micOk = micPermissionGranted.value,
                         notifOk = notifPermissionGranted.value,
+                        sfxMuted = silentMode,
+                        wolProfile = wolProfileState.value,
                         keys = keysState.value,
                         memories = memoryState.value,
+                        discoveredModels = discoveredModelsState.value,
+                        discoveryStatus = discoveryStatusState.value,
+                        onToggleSfxMute = { muted -> agentLoop.setSilentMode(muted) },
+                        onSaveWol = { profile ->
+                            WakeOnLan.saveProfile(this@MainActivity, profile)
+                            wolProfileState.value = profile
+                            Toast.makeText(this@MainActivity, "PC profile saved", Toast.LENGTH_SHORT).show()
+                        },
+                        onSendWol = { profile ->
+                            if (!WakeOnLan.isValidMac(profile.macAddress)) {
+                                Toast.makeText(this@MainActivity, "Enter a valid MAC (e.g. AA:BB:CC:DD:EE:FF)", Toast.LENGTH_SHORT).show()
+                            } else {
+                                WakeOnLan.saveProfile(this@MainActivity, profile)
+                                wolProfileState.value = profile
+                                CoroutineScope(Dispatchers.IO).launch {
+                                    val result = WakeOnLan.sendMagicPacket(profile)
+                                    withContext(Dispatchers.Main) {
+                                        val msg = result.getOrElse { it.message ?: "WOL failed" }
+                                        if (result.isSuccess) sfxEngine.playDone() else sfxEngine.playError()
+                                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        },
+                        onSearchModels = { provider, apiKey, baseUrl, autoPick, onPicked ->
+                            searchModels(provider, apiKey, baseUrl, autoPick, onPicked)
+                        },
                         onOpenAccessibility = {
                             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                         },
@@ -340,7 +451,8 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onAddKey = { label, provider, apiKey, model, baseUrl ->
-                            keyPool.addKey(label, provider, apiKey, model, baseUrl)
+                            val fallbacks = discoveredModelsState.value.take(12)
+                            keyPool.addKey(label, provider, apiKey, model, baseUrl, fallbacks)
                             keysState.value = keyPool.listKeys()
                         },
                         onRemoveKey = { id ->
@@ -381,6 +493,7 @@ class MainActivity : ComponentActivity() {
         steps: List<StepLog>,
         onToggleOrb: () -> Unit,
         onToggleSilent: () -> Unit,
+        onPreviewSpotlight: () -> Unit,
         onSubmitGoal: (String) -> Unit
     ) {
         var inputText by remember { mutableStateOf("") }
@@ -404,13 +517,25 @@ class MainActivity : ComponentActivity() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text(
-                        text = "SkyPilot",
-                        color = TextPrimary,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "SkyPilot",
+                            color = TextPrimary,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(CyanSoft.copy(alpha = 0.35f))
+                                .border(1.dp, CyanAccent.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("v2.1.0", color = CyanAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                     Text(
                         text = statusLine,
                         color = TextMuted,
@@ -420,38 +545,58 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (silentMode) CyanSoft.copy(alpha = 0.35f) else SurfaceElevated)
-                        .border(
-                            1.dp,
-                            if (silentMode) CyanAccent else BorderSlate,
-                            RoundedCornerShape(999.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(SurfaceElevated)
+                            .border(1.dp, BorderSlate, RoundedCornerShape(999.dp))
+                            .clickable { onPreviewSpotlight() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Visibility,
+                            contentDescription = "Preview Spotlight",
+                            tint = CyanAccent,
+                            modifier = Modifier.size(15.dp)
                         )
-                        .clickable { onToggleSilent() }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = if (silentMode) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
-                        contentDescription = "Silent Mode",
-                        tint = if (silentMode) CyanAccent else TextMuted,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (silentMode) "Silent" else "Voice",
-                        color = if (silentMode) CyanAccent else TextMuted,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Spotlight", color = CyanAccent, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (silentMode) CyanSoft.copy(alpha = 0.35f) else SurfaceElevated)
+                            .border(
+                                1.dp,
+                                if (silentMode) CyanAccent else BorderSlate,
+                                RoundedCornerShape(999.dp)
+                            )
+                            .clickable { onToggleSilent() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (silentMode) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = "Silent Mode",
+                            tint = if (silentMode) CyanAccent else TextMuted,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (silentMode) "Silent" else "SFX",
+                            color = if (silentMode) CyanAccent else TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                 }
             }
 
             Spacer(Modifier.height(18.dp))
 
-            // Glowing Orb
             Box(
                 modifier = Modifier
                     .size(116.dp)
@@ -485,7 +630,6 @@ class MainActivity : ComponentActivity() {
 
             Spacer(Modifier.height(14.dp))
 
-            // Live step timeline
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
@@ -501,7 +645,7 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "Try: \"open camera and swipe to video\" or \"دوربین رو باز کن و برو روی ویدیو\"",
+                                text = "Universal Pixel Vision ready — try any app, editor, game, or ask \"what do you see?\" / \"این چیه؟\"",
                                 color = TextMuted,
                                 fontSize = 13.sp,
                                 modifier = Modifier.padding(14.dp)
@@ -552,7 +696,7 @@ class MainActivity : ComponentActivity() {
                         .background(CyanAccent)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Send,
+                        imageVector = Icons.AutoMirrored.Rounded.Send,
                         contentDescription = "Send",
                         tint = BgSlate
                     )
@@ -598,7 +742,8 @@ class MainActivity : ComponentActivity() {
                             text = step.title,
                             color = TextPrimary,
                             fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
                         )
                         if (step.latencyMs > 0L) {
                             Text(
@@ -635,7 +780,7 @@ class MainActivity : ComponentActivity() {
         ) {
             item {
                 Text(
-                    text = "Specialists",
+                    text = "Specialists · v2.1.0",
                     color = TextPrimary,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold
@@ -643,7 +788,7 @@ class MainActivity : ComponentActivity() {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = if (bestKey != null) {
-                        "Active route: ${bestKey.provider.displayName} (${bestKey.label}) · $totalKeys key(s)"
+                        "Parallel route: ${bestKey.provider.displayName} (${bestKey.model}) · $totalKeys key(s)"
                     } else {
                         "No healthy API keys configured — add one in Setup."
                     },
@@ -726,8 +871,16 @@ class MainActivity : ComponentActivity() {
         overlayOk: Boolean,
         micOk: Boolean,
         notifOk: Boolean,
+        sfxMuted: Boolean,
+        wolProfile: WolPcProfile,
         keys: List<ApiKeyEntry>,
         memories: List<MemoryItem>,
+        discoveredModels: List<DiscoveredModel>,
+        discoveryStatus: String,
+        onToggleSfxMute: (Boolean) -> Unit,
+        onSaveWol: (WolPcProfile) -> Unit,
+        onSendWol: (WolPcProfile) -> Unit,
+        onSearchModels: (ApiProvider, String, String, Boolean, (String) -> Unit) -> Unit,
         onOpenAccessibility: () -> Unit,
         onOpenOverlay: () -> Unit,
         onRequestMic: () -> Unit,
@@ -745,6 +898,10 @@ class MainActivity : ComponentActivity() {
         var providerMenuOpen by remember { mutableStateOf(false) }
         var newMemoryText by remember { mutableStateOf("") }
 
+        var pcName by remember(wolProfile.name) { mutableStateOf(wolProfile.name) }
+        var pcMac by remember(wolProfile.macAddress) { mutableStateOf(wolProfile.macAddress) }
+        var pcBroadcast by remember(wolProfile.broadcastIp) { mutableStateOf(wolProfile.broadcastIp) }
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -752,13 +909,115 @@ class MainActivity : ComponentActivity() {
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item {
-                Text("Permissions", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text("Permissions & Audio", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             }
 
-            item { PermissionRow("Accessibility Service", accessibilityOk, onOpenAccessibility) }
-            item { PermissionRow("Overlay (Floating Pill & Cursor)", overlayOk, onOpenOverlay) }
+            item { PermissionRow("Accessibility Service (Pixel Vision)", accessibilityOk, onOpenAccessibility) }
+            item { PermissionRow("Overlay (Pill, Cursor & Spotlight)", overlayOk, onOpenOverlay) }
             item { PermissionRow("Microphone", micOk, onRequestMic) }
             item { PermissionRow("Notifications", notifOk, onRequestNotif) }
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SurfaceSlate),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, BorderSlate, RoundedCornerShape(12.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (sfxMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = "SFX Mute",
+                            tint = CyanAccent
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("SFX Mute (Silent Skydive Mode)", color = TextPrimary, fontSize = 14.sp)
+                            Text("Silences AudioTrack cues & spoken narration", color = TextMuted, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = sfxMuted,
+                            onCheckedChange = onToggleSfxMute,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = BgSlate,
+                                checkedTrackColor = CyanAccent
+                            )
+                        )
+                    }
+                }
+            }
+
+            item {
+                Spacer(Modifier.height(6.dp))
+                Text("Wake-on-LAN PC Link", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            }
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SurfaceSlate),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, BorderSlate, RoundedCornerShape(14.dp))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Computer, contentDescription = null, tint = CyanAccent)
+                            Spacer(Modifier.width(8.dp))
+                            Text("102-byte Magic Packet Sender", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedTextField(
+                            value = pcName,
+                            onValueChange = { pcName = it },
+                            label = { Text("PC Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = pcMac,
+                            onValueChange = { pcMac = it },
+                            label = { Text("MAC (AA:BB:CC:DD:EE:FF)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = pcBroadcast,
+                            onValueChange = { pcBroadcast = it },
+                            label = { Text("Broadcast IP") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    onSaveWol(WolPcProfile(name = pcName, macAddress = pcMac, broadcastIp = pcBroadcast))
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Save PC", color = CyanAccent)
+                            }
+                            Button(
+                                onClick = {
+                                    onSendWol(WolPcProfile(name = pcName, macAddress = pcMac, broadcastIp = pcBroadcast))
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgSlate),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Wake PC", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
 
             item {
                 Spacer(Modifier.height(6.dp))
@@ -823,6 +1082,75 @@ class MainActivity : ComponentActivity() {
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    onSearchModels(selectedProvider, newApiKey, newBaseUrl, false) { picked ->
+                                        newModel = picked
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = CyanAccent)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Search Free Models", color = CyanAccent, fontSize = 11.sp, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onSearchModels(selectedProvider, newApiKey, newBaseUrl, true) { picked ->
+                                        newModel = picked
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp), tint = GreenOk)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Auto-Pick Best Free", color = GreenOk, fontSize = 11.sp, maxLines = 1)
+                            }
+                        }
+
+                        if (discoveryStatus.isNotBlank()) {
+                            Text(
+                                text = discoveryStatus,
+                                color = TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+
+                        if (discoveredModels.isNotEmpty()) {
+                            discoveredModels.take(4).forEach { m ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(SurfaceElevated)
+                                        .clickable { newModel = m.id }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = m.id,
+                                        color = TextPrimary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            if (m.supportsVision) append("VISION ")
+                                            if (m.isFree) append("FREE")
+                                        }.trim(),
+                                        color = if (m.supportsVision) CyanAccent else GreenOk,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
                         Button(
                             onClick = {
                                 if (newApiKey.isNotBlank()) {
@@ -867,6 +1195,13 @@ class MainActivity : ComponentActivity() {
                                 color = TextMuted,
                                 fontSize = 12.sp
                             )
+                            if (key.fallbackModels.isNotEmpty()) {
+                                Text(
+                                    text = "${key.fallbackModels.size} fallback model(s) ready",
+                                    color = CyanAccent,
+                                    fontSize = 10.sp
+                                )
+                            }
                         }
                         Text(
                             text = if (healthy) "READY" else "COOLDOWN",

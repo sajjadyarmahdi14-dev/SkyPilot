@@ -6,15 +6,21 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 
 data class ScreenNodeSnapshot(
@@ -54,6 +60,11 @@ class ScreenAgentService : AccessibilityService() {
         }
     }
 
+    fun screenCenter(): Pair<Float, Float> {
+        val m = resources.displayMetrics
+        return Pair(m.widthPixels * 0.5f, m.heightPixels * 0.5f)
+    }
+
     fun captureScreenJson(maxNodes: Int = 90): String {
         val metrics = resources.displayMetrics
         val width = metrics.widthPixels
@@ -90,6 +101,75 @@ class ScreenAgentService : AccessibilityService() {
             put("height", height)
             put("nodes", nodesArray)
         }.toString()
+    }
+
+    /**
+     * Captures a live JPEG screenshot (max width 720px, quality 65%) ONLY when the
+     * Accessibility tree is sparse (< 6 labeled nodes) or the user asks a visual question.
+     * Requires Android 11+ (API 30+) and `android:canTakeScreenshot="true"`.
+     */
+    suspend fun captureScreenBase64IfSparse(
+        screenJson: String,
+        userGoal: String,
+        maxWidth: Int = 720,
+        jpegQuality: Int = 65
+    ): String? {
+        if (!shouldAttachScreenshot(screenJson, userGoal)) return null
+        return captureScreenBase64(maxWidth = maxWidth, jpegQuality = jpegQuality)
+    }
+
+    suspend fun captureScreenBase64(maxWidth: Int = 720, jpegQuality: Int = 65): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return suspendCancellableCoroutine { cont ->
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(result: ScreenshotResult) {
+                            var hwBitmap: Bitmap? = null
+                            var softBitmap: Bitmap? = null
+                            var scaledBitmap: Bitmap? = null
+                            try {
+                                val buffer = result.hardwareBuffer
+                                val colorSpace = result.colorSpace
+                                hwBitmap = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                                buffer.close()
+                                if (hwBitmap == null) {
+                                    if (cont.isActive) cont.resume(null)
+                                    return
+                                }
+                                softBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                val target = if (softBitmap.width > maxWidth && maxWidth > 0) {
+                                    val ratio = maxWidth.toFloat() / softBitmap.width.toFloat()
+                                    val newHeight = (softBitmap.height * ratio).toInt().coerceAtLeast(1)
+                                    scaledBitmap = Bitmap.createScaledBitmap(softBitmap, maxWidth, newHeight, true)
+                                    scaledBitmap
+                                } else {
+                                    softBitmap
+                                }
+                                val baos = ByteArrayOutputStream()
+                                target.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(35, 90), baos)
+                                val encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                                if (cont.isActive) cont.resume(encoded)
+                            } catch (_: Exception) {
+                                if (cont.isActive) cont.resume(null)
+                            } finally {
+                                if (scaledBitmap != null && scaledBitmap !== softBitmap) scaledBitmap.recycle()
+                                softBitmap?.recycle()
+                                hwBitmap?.recycle()
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                )
+            } catch (_: Exception) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
     }
 
     private fun resolveAppLabel(pkg: String): String {
@@ -147,6 +227,21 @@ class ScreenAgentService : AccessibilityService() {
         }
     }
 
+    fun findNodeBoundsByLabel(label: String): RectF? {
+        val target = label.trim()
+        if (target.isEmpty()) return null
+        val root = rootInActiveWindow ?: return null
+        val nodes = mutableListOf<ScreenNodeSnapshot>()
+        collectNodes(root, nodes, 120)
+        val lower = target.lowercase()
+        val match = nodes.firstOrNull {
+            it.text.equals(target, ignoreCase = true) || it.contentDesc.equals(target, ignoreCase = true)
+        } ?: nodes.firstOrNull {
+            it.text.lowercase().contains(lower) || it.contentDesc.lowercase().contains(lower)
+        } ?: return null
+        return RectF(match.left.toFloat(), match.top.toFloat(), match.right.toFloat(), match.bottom.toFloat())
+    }
+
     suspend fun tap(x: Float, y: Float, onVisual: ((Float, Float) -> Unit)? = null): Boolean {
         onVisual?.invoke(x, y)
         val path = Path().apply { moveTo(x, y) }
@@ -154,6 +249,27 @@ class ScreenAgentService : AccessibilityService() {
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 65L))
             .build()
         return dispatchGestureAwait(gesture)
+    }
+
+    suspend fun longPress(
+        x: Float,
+        y: Float,
+        durationMs: Long = 650L,
+        onVisual: ((Float, Float) -> Unit)? = null
+    ): Boolean {
+        onVisual?.invoke(x, y)
+        val path = Path().apply { moveTo(x, y) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(450L, 1800L)))
+            .build()
+        return dispatchGestureAwait(gesture)
+    }
+
+    suspend fun doubleTap(x: Float, y: Float, onVisual: ((Float, Float) -> Unit)? = null): Boolean {
+        val first = tap(x, y, onVisual)
+        delay(85L)
+        val second = tap(x, y, onVisual)
+        return first && second
     }
 
     suspend fun tapLabel(label: String, onVisual: ((Float, Float) -> Unit)? = null): Boolean {
@@ -173,6 +289,41 @@ class ScreenAgentService : AccessibilityService() {
         return tap(match.x.toFloat(), match.y.toFloat(), onVisual)
     }
 
+    suspend fun tapAnyMatchingLabel(
+        candidates: List<String>,
+        onVisual: ((Float, Float) -> Unit)? = null
+    ): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val nodes = mutableListOf<ScreenNodeSnapshot>()
+        collectNodes(root, nodes, 140)
+        for (candidate in candidates) {
+            val lower = candidate.lowercase()
+            val match = nodes.firstOrNull {
+                it.text.lowercase().contains(lower) || it.contentDesc.lowercase().contains(lower)
+            }
+            if (match != null) {
+                return tap(match.x.toFloat(), match.y.toFloat(), onVisual)
+            }
+        }
+        return false
+    }
+
+    suspend fun takePhoto(onVisual: ((Float, Float) -> Unit)? = null): Boolean {
+        val shutterHints = listOf(
+            "shutter", "take photo", "capture", "take picture", "photo button",
+            "دکمه شاتر", "شاتر", "عکس بگیر", "گرفتن عکس", "ثبت عکس"
+        )
+        return tapAnyMatchingLabel(shutterHints, onVisual)
+    }
+
+    suspend fun switchCamera(onVisual: ((Float, Float) -> Unit)? = null): Boolean {
+        val flipHints = listOf(
+            "switch camera", "flip camera", "front camera", "rear camera", "switch", "flip",
+            "تغییر دوربین", "دوربین جلو", "دوربین عقب", "برعکس"
+        )
+        return tapAnyMatchingLabel(flipHints, onVisual)
+    }
+
     suspend fun swipe(
         x1: Float,
         y1: Float,
@@ -187,10 +338,19 @@ class ScreenAgentService : AccessibilityService() {
             lineTo(x2, y2)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(120L, 900L)))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(120L, 1200L)))
             .build()
         return dispatchGestureAwait(gesture)
     }
+
+    suspend fun drag(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = 650L,
+        onVisual: ((Float, Float, Float, Float) -> Unit)? = null
+    ): Boolean = swipe(x1, y1, x2, y2, durationMs.coerceIn(450L, 1600L), onVisual)
 
     suspend fun swipe(
         direction: String,
@@ -211,6 +371,37 @@ class ScreenAgentService : AccessibilityService() {
         }
     }
 
+    suspend fun drawShape(
+        shape: String,
+        cx: Float,
+        cy: Float,
+        radius: Float = 160f,
+        durationMs: Long = 750L,
+        onVisual: ((Float, Float) -> Unit)? = null
+    ): Boolean {
+        onVisual?.invoke(cx, cy)
+        val path = DrawShapes.buildPath(shape, cx, cy, radius)
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(300L, 2000L)))
+            .build()
+        return dispatchGestureAwait(gesture)
+    }
+
+    suspend fun dismissBenignBlocker(onVisual: ((Float, Float) -> Unit)? = null): String? {
+        val root = rootInActiveWindow ?: return null
+        val nodes = mutableListOf<ScreenNodeSnapshot>()
+        collectNodes(root, nodes, 120)
+
+        for (node in nodes) {
+            val candidate = node.text.ifBlank { node.contentDesc }.trim()
+            if (node.clickable && SafetyGuard.isBenignDismissLabel(candidate)) {
+                val tapped = tap(node.x.toFloat(), node.y.toFloat(), onVisual)
+                if (tapped) return candidate
+            }
+        }
+        return null
+    }
+
     fun typeText(text: String): Boolean {
         val root = rootInActiveWindow ?: return false
         val target = findEditableNode(root, preferFocused = true)
@@ -225,7 +416,6 @@ class ScreenAgentService : AccessibilityService() {
             return true
         }
 
-        // Clipboard fallback for apps that reject ACTION_SET_TEXT
         return try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("SkyPilot", text))
@@ -246,10 +436,9 @@ class ScreenAgentService : AccessibilityService() {
             }
         }
 
-        // Fallback: click submit/send/search button if visible
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         collectRawNodes(root, nodes, 120)
-        val submitWords = listOf("send", "submit", "search", "done", "go", "save", "ارسال", "جستجو", "ثبت", "ذخیره")
+        val submitWords = listOf("send", "submit", "search", "done", "go", "save", "run", "ارسال", "جستجو", "ثبت", "ذخیره")
         val submitNode = nodes.firstOrNull { node ->
             if (!node.isClickable) return@firstOrNull false
             val t = node.text?.toString()?.lowercase().orEmpty()
@@ -262,6 +451,8 @@ class ScreenAgentService : AccessibilityService() {
     fun performGlobalBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun performGlobalHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
+
+    fun performGlobalRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
 
     private fun findEditableNode(
         node: AccessibilityNodeInfo?,
@@ -313,10 +504,46 @@ class ScreenAgentService : AccessibilityService() {
     }
 
     companion object {
+        const val SPARSE_NODE_THRESHOLD = 6
+
+        private val VISUAL_QUESTION_KEYWORDS = listOf(
+            "what do you see", "what is this", "this", "look at", "on screen", "screenshot",
+            "این چیه", "چی میبینی", "چی می‌بینی", "این صفحه", "ببین"
+        )
+
         @Volatile
         var instance: ScreenAgentService? = null
             private set
 
         fun isConnected(): Boolean = instance != null
+
+        fun countLabeledNodes(screenJson: String): Int {
+            return try {
+                val arr = JSONObject(screenJson).optJSONArray("nodes") ?: return 0
+                var count = 0
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optString("text", "").isNotBlank() || obj.optString("desc", "").isNotBlank()) {
+                        count++
+                    }
+                }
+                count
+            } catch (_: Exception) {
+                0
+            }
+        }
+
+        fun isVisualQuestion(userGoal: String): Boolean {
+            val lower = userGoal.trim().lowercase()
+            return VISUAL_QUESTION_KEYWORDS.any { lower.contains(it) }
+        }
+
+        fun shouldAttachScreenshot(
+            screenJson: String,
+            userGoal: String,
+            threshold: Int = SPARSE_NODE_THRESHOLD
+        ): Boolean {
+            return countLabeledNodes(screenJson) < threshold || isVisualQuestion(userGoal)
+        }
     }
 }

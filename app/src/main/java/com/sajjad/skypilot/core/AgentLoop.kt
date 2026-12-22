@@ -3,8 +3,8 @@ package com.sajjad.skypilot.core
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioManager
-import android.media.ToneGenerator
+import android.graphics.RectF
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import com.sajjad.skypilot.ui.FloatingHudController
@@ -12,12 +12,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 data class StepLog(
     val stepNumber: Int,
@@ -37,16 +38,12 @@ data class SpecialistStatus(
     val stepCount: Int = 0
 )
 
-/**
- * Pure-JVM loop guard so AgentLoop never repeats the same (screenHash, actionSignature)
- * twice without progress.
- */
 class LoopGuard(private val maxRepeats: Int = 2) {
     private val seen = mutableMapOf<String, Int>()
 
     fun recordAndCheckStuck(screenJson: String, decision: AgentDecision): Boolean {
         val screenHash = screenJson.hashCode()
-        val actionSig = "${decision.action}|${decision.label}|${decision.app}|${decision.direction}|${decision.x},${decision.y}|${decision.text}"
+        val actionSig = "${decision.action}|${decision.label}|${decision.app}|${decision.direction}|${decision.shape}|${decision.x},${decision.y}|${decision.text}"
         val key = "$screenHash::$actionSig"
         val count = (seen[key] ?: 0) + 1
         seen[key] = count
@@ -64,6 +61,7 @@ class AgentLoop(
     private val agentClient: AgentClient,
     private val memoryStore: MemoryStore,
     private val hudController: FloatingHudController,
+    private val sfxEngine: SfxEngine,
     private val onSpeak: (String) -> Unit
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -87,6 +85,7 @@ class AgentLoop(
 
     fun setSilentMode(enabled: Boolean) {
         _silentMode.value = enabled
+        sfxEngine.isMuted = enabled
     }
 
     fun stop(reason: String = "Stopped") {
@@ -95,7 +94,8 @@ class AgentLoop(
         _isRunning.value = false
         _statusLine.value = reason
         resetSpecialistsIdle()
-        hudController.showPill(reason, "", false)
+        hudController.clearHighlight()
+        hudController.showPill(reason, "", false, activeAgentCount())
     }
 
     fun runGoal(rawGoal: String) {
@@ -107,27 +107,53 @@ class AgentLoop(
         _steps.value = emptyList()
         _isRunning.value = true
         _statusLine.value = "Starting: $goal"
-        hudController.showPill(goal, "0/$MAX_STEPS", true)
+        sfxEngine.playWake()
+        hudController.clearHighlight()
+        hudController.showPill(goal, "0/$MAX_STEPS", true, 1)
 
         activeJob = scope.launch {
             val history = mutableListOf<String>()
+            var blockerAttempts = 0
             try {
                 for (step in 1..MAX_STEPS) {
-                    val screenJson = ScreenAgentService.instance?.captureScreenJson()
-                        ?: "{\"pkg\":\"\",\"app\":\"\",\"width\":0,\"height\":0,\"nodes\":[],\"note\":\"accessibility_disconnected\"}"
+                    val service = ScreenAgentService.instance
 
-                    setSpecialistWorking("screen", 0L)
-                    hudController.showPill("Reading screen...", "$step/$MAX_STEPS", true)
+                    // Parallel multi-agent context gathering: Screen Pilot + Memory + Chat (Notifications/Emails)
+                    setMultipleSpecialistsWorking(setOf("screen", "memory", "chat"))
+                    hudController.showPill("Gathering screen + context...", "$step/$MAX_STEPS", true, activeAgentCount())
 
-                    val callResult = withContext(Dispatchers.IO) {
-                        agentClient.decide(
-                            goal = goal,
-                            screenJson = screenJson,
-                            history = history,
-                            memoryContext = memoryStore.formatForPrompt(),
-                            notificationContext = NotificationBuffer.formatForPrompt()
-                        )
+                    val (screenJson, screenshotBase64, memoryCtx, notifCtx) = coroutineScope {
+                        val screenDeferred = async(Dispatchers.Main) {
+                            service?.captureScreenJson()
+                                ?: "{\"pkg\":\"\",\"app\":\"\",\"width\":0,\"height\":0,\"nodes\":[],\"note\":\"accessibility_disconnected\"}"
+                        }
+                        val memoryDeferred = async(Dispatchers.Default) {
+                            memoryStore.formatForPrompt()
+                        }
+                        val notifDeferred = async(Dispatchers.Default) {
+                            NotificationBuffer.formatForPrompt(limit = 6)
+                        }
+                        val json = screenDeferred.await()
+                        val shot = if (service != null) {
+                            service.captureScreenBase64IfSparse(json, goal)
+                        } else {
+                            null
+                        }
+                        GatheredContext(json, shot, memoryDeferred.await(), notifDeferred.await())
                     }
+
+                    val visionTag = if (screenshotBase64 != null) " + Vision" else ""
+                    hudController.showPill("Thinking$visionTag...", "$step/$MAX_STEPS", true, activeAgentCount())
+
+                    // Hedged Race with automatic vision model preference + key/model failover
+                    val callResult = agentClient.decideWithHedgedRace(
+                        goal = goal,
+                        screenJson = screenJson,
+                        history = history,
+                        memoryContext = memoryCtx,
+                        notificationContext = notifCtx,
+                        screenshotBase64 = screenshotBase64
+                    )
 
                     val decision = callResult.decision
                     val latency = callResult.latencyMs
@@ -145,15 +171,27 @@ class AgentLoop(
                             )
                         )
                         _statusLine.value = "Confirmation required before continuing."
-                        playChime(done = false)
+                        sfxEngine.playError()
                         onSpeak("Please confirm before I perform that sensitive action.")
-                        hudController.showPill("Confirm action", "$step/$MAX_STEPS", false)
+                        hudController.showPill("Confirm action", "$step/$MAX_STEPS", false, 0)
+                        hudController.showSpotlightAnswer(goal, "Safety check paused before '${decision.action}'. Please confirm manually.")
                         break
                     }
 
-                    if (decision.action != "done" && decision.action != "ask" &&
+                    if (decision.action !in setOf("done", "ask", "highlight", "coach_cue") &&
                         loopGuard.recordAndCheckStuck(screenJson, decision)
                     ) {
+                        if (service != null && blockerAttempts < BLOCKER_BACKOFF_MS.size) {
+                            val dismissed = service.dismissBenignBlocker { x, y -> hudController.animateTap(x, y) }
+                            if (dismissed != null) {
+                                val waitMs = BLOCKER_BACKOFF_MS[blockerAttempts]
+                                blockerAttempts++
+                                history.add("Step $step self-heal: dismissed benign popup '$dismissed'")
+                                delay(waitMs)
+                                continue
+                            }
+                        }
+
                         appendStep(
                             StepLog(
                                 stepNumber = step,
@@ -165,16 +203,17 @@ class AgentLoop(
                             )
                         )
                         _statusLine.value = "Stopped to avoid repeating the same step."
-                        playChime(done = false)
-                        hudController.showPill("Stopped (no progress)", "$step/$MAX_STEPS", false)
+                        sfxEngine.playError()
+                        hudController.showPill("Stopped (no progress)", "$step/$MAX_STEPS", false, 0)
                         break
                     }
 
                     val labelSummary = formatStepTitle(decision)
+                    val modelInfo = if (screenshotBase64 != null) " [vision: ${callResult.modelUsed.substringAfterLast('/')}]" else ""
                     appendStep(
                         StepLog(
                             stepNumber = step,
-                            title = labelSummary,
+                            title = labelSummary + modelInfo,
                             detail = decision.say,
                             action = decision.action,
                             agent = decision.agent,
@@ -183,30 +222,37 @@ class AgentLoop(
                     )
                     history.add("Step $step: $labelSummary -> ${decision.say}")
                     _statusLine.value = decision.say
-                    hudController.showPill(labelSummary, "$step/$MAX_STEPS", true)
+                    hudController.showPill(labelSummary, "$step/$MAX_STEPS", true, activeAgentCount())
 
                     if (decision.action == "done" || decision.action == "ask") {
-                        playChime(done = decision.action == "done")
-                        onSpeak(decision.say)
-                        hudController.showPill(decision.say, "$step/$MAX_STEPS", false)
+                        if (decision.action == "done") sfxEngine.playDone() else sfxEngine.playTick()
+                        if (!_silentMode.value) onSpeak(decision.say)
+                        hudController.showPill(decision.say, "$step/$MAX_STEPS", false, 0)
+                        hudController.showSpotlightAnswer(goal, decision.say)
                         break
                     }
 
-                    if (_silentMode.value) {
-                        playTick()
-                    } else if (step == 1 && decision.say.isNotBlank()) {
+                    sfxEngine.playTick()
+                    if (!_silentMode.value && step == 1 && decision.say.isNotBlank()) {
                         onSpeak(decision.say)
                     }
 
-                    val executed = executeAction(decision)
+                    val executed = executeAction(decision, step)
                     if (!executed && decision.action != "wait") {
                         history.add("Step $step note: action '${decision.action}' reported false")
+                        if (service != null && blockerAttempts < BLOCKER_BACKOFF_MS.size) {
+                            val dismissed = service.dismissBenignBlocker { x, y -> hudController.animateTap(x, y) }
+                            if (dismissed != null) {
+                                delay(BLOCKER_BACKOFF_MS[blockerAttempts])
+                                blockerAttempts++
+                            }
+                        }
                     }
 
                     delay(SETTLE_DELAY_MS)
                 }
             } catch (e: Exception) {
-                val msg = e.message?.take(120) ?: "Agent error"
+                val msg = e.message?.take(140) ?: "Agent error"
                 appendStep(
                     StepLog(
                         stepNumber = _steps.value.size + 1,
@@ -217,8 +263,8 @@ class AgentLoop(
                     )
                 )
                 _statusLine.value = msg
-                playChime(done = false)
-                hudController.showPill(msg, "", false)
+                sfxEngine.playError()
+                hudController.showPill(msg, "", false, 0)
             } finally {
                 _isRunning.value = false
                 resetSpecialistsIdle()
@@ -226,29 +272,41 @@ class AgentLoop(
         }
     }
 
-    private suspend fun executeAction(decision: AgentDecision): Boolean {
+    private data class GatheredContext(
+        val screenJson: String,
+        val screenshotBase64: String?,
+        val memoryCtx: String,
+        val notifCtx: String
+    )
+
+    private suspend fun executeAction(decision: AgentDecision, step: Int): Boolean {
         val service = ScreenAgentService.instance
+        val onTapVisual: (Float, Float) -> Unit = { x, y -> hudController.animateTap(x, y) }
+        val onSwipeVisual: (Float, Float, Float, Float) -> Unit = { x1, y1, x2, y2 ->
+            hudController.animateSwipe(x1, y1, x2, y2)
+        }
+
         return when (decision.action) {
             "open_app" -> launchAppFuzzy(decision.app)
+            "open_url" -> openUrl(decision.text.ifBlank { decision.label })
             "tap" -> {
                 if (service == null) return false
-                val onVisual: (Float, Float) -> Unit = { x, y -> hudController.animateTap(x, y) }
                 if (decision.label.isNotBlank()) {
-                    val tappedLabel = service.tapLabel(decision.label, onVisual)
+                    val tappedLabel = service.tapLabel(decision.label, onTapVisual)
                     if (tappedLabel) true else if (decision.x > 0 || decision.y > 0) {
-                        service.tap(decision.x.toFloat(), decision.y.toFloat(), onVisual)
+                        service.tap(decision.x.toFloat(), decision.y.toFloat(), onTapVisual)
                     } else false
                 } else {
-                    service.tap(decision.x.toFloat(), decision.y.toFloat(), onVisual)
+                    service.tap(decision.x.toFloat(), decision.y.toFloat(), onTapVisual)
                 }
             }
+            "tap_label" -> service?.tapLabel(decision.label.ifBlank { decision.text }, onTapVisual) ?: false
+            "long_press" -> service?.longPress(decision.x.toFloat(), decision.y.toFloat(), 650L, onTapVisual) ?: false
+            "double_tap" -> service?.doubleTap(decision.x.toFloat(), decision.y.toFloat(), onTapVisual) ?: false
             "swipe" -> {
                 if (service == null) return false
-                val onVisual: (Float, Float, Float, Float) -> Unit = { x1, y1, x2, y2 ->
-                    hudController.animateSwipe(x1, y1, x2, y2)
-                }
                 if (decision.direction.isNotBlank()) {
-                    service.swipe(decision.direction, onVisual)
+                    service.swipe(decision.direction, onSwipeVisual)
                 } else {
                     service.swipe(
                         decision.x.toFloat(),
@@ -256,14 +314,44 @@ class AgentLoop(
                         decision.x2.toFloat(),
                         decision.y2.toFloat(),
                         280L,
-                        onVisual
+                        onSwipeVisual
                     )
                 }
             }
+            "drag" -> service?.drag(
+                decision.x.toFloat(),
+                decision.y.toFloat(),
+                decision.x2.toFloat(),
+                decision.y2.toFloat(),
+                650L,
+                onSwipeVisual
+            ) ?: false
             "type" -> service?.typeText(decision.text) ?: false
-            "enter" -> service?.pressEnter() ?: false
+            "press_enter" -> service?.pressEnter() ?: false
             "back" -> service?.performGlobalBack() ?: false
             "home" -> service?.performGlobalHome() ?: false
+            "recents" -> service?.performGlobalRecents() ?: false
+            "draw_shape" -> {
+                if (service == null) return false
+                val (dcx, dcy) = service.screenCenter()
+                val cx = if (decision.x > 0) decision.x.toFloat() else dcx
+                val cy = if (decision.y > 0) decision.y.toFloat() else dcy
+                val shapeName = decision.shape.ifBlank { decision.label.ifBlank { "circle" } }
+                service.drawShape(shapeName, cx, cy, decision.radius.toFloat(), 750L, onTapVisual)
+            }
+            "take_photo" -> service?.takePhoto(onTapVisual) ?: false
+            "switch_camera" -> service?.switchCamera(onTapVisual) ?: false
+            "termux_exec" -> runInTermux(decision.text.ifBlank { decision.label })
+            "highlight" -> {
+                val box = resolveCueBox(service, decision)
+                hudController.showHighlightRing(box, decision.label.ifBlank { decision.say })
+                true
+            }
+            "coach_cue" -> {
+                val box = resolveCueBox(service, decision)
+                hudController.showCoachingCue(step, MAX_STEPS, decision.label.ifBlank { decision.say }, box)
+                true
+            }
             "wait" -> {
                 delay(700L)
                 true
@@ -272,11 +360,49 @@ class AgentLoop(
         }
     }
 
+    private fun resolveCueBox(service: ScreenAgentService?, decision: AgentDecision): RectF {
+        if (service != null && decision.label.isNotBlank()) {
+            val found = service.findNodeBoundsByLabel(decision.label)
+            if (found != null) return found
+        }
+        val cx = if (decision.x > 0) decision.x.toFloat() else 540f
+        val cy = if (decision.y > 0) decision.y.toFloat() else 960f
+        val r = 72f
+        return RectF(cx - r, cy - r, cx + r, cy + r)
+    }
+
+    private suspend fun runInTermux(command: String): Boolean {
+        val cleanCmd = command.trim()
+        if (cleanCmd.isEmpty()) return false
+        val launched = launchAppFuzzy("com.termux")
+        if (!launched) return false
+        delay(950L)
+        val service = ScreenAgentService.instance ?: return false
+        val typed = service.typeText(cleanCmd)
+        delay(180L)
+        val entered = service.pressEnter()
+        return typed || entered
+    }
+
+    private fun openUrl(rawUrl: String): Boolean {
+        val url = rawUrl.trim()
+        if (url.isEmpty()) return false
+        val normalized = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun launchAppFuzzy(requestedApp: String): Boolean {
         val query = requestedApp.trim().lowercase()
         if (query.isEmpty()) return false
 
-        // Direct camera intent shortcut for reliable launch across OEMs
         if (query == "camera" || query == "دوربین") {
             val camIntent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -285,7 +411,6 @@ class AgentLoop(
                 context.startActivity(camIntent)
                 return true
             } catch (_: Exception) {
-                // Fall through to PackageManager scan.
             }
         }
 
@@ -302,6 +427,7 @@ class AgentLoop(
             val label = pm.getApplicationLabel(info).toString().lowercase()
             val pkg = info.packageName.lowercase()
             val score = when {
+                pkg == query -> 110
                 label == query -> 100
                 label.startsWith(query) -> 80
                 label.contains(query) -> 60
@@ -322,12 +448,24 @@ class AgentLoop(
 
     private fun formatStepTitle(d: AgentDecision): String = when (d.action) {
         "open_app" -> "Open ${d.app.ifBlank { "app" }}"
+        "open_url" -> "Open URL"
         "tap" -> if (d.label.isNotBlank()) "Tap \"${d.label}\"" else "Tap (${d.x}, ${d.y})"
+        "tap_label" -> "Tap \"${d.label.ifBlank { d.text }}\""
+        "long_press" -> "Long Press (${d.x}, ${d.y})"
+        "double_tap" -> "Double Tap (${d.x}, ${d.y})"
         "swipe" -> if (d.direction.isNotBlank()) "Swipe ${d.direction}" else "Swipe"
+        "drag" -> "Drag"
         "type" -> "Type \"${d.text.take(28)}\""
-        "enter" -> "Press Enter"
+        "press_enter" -> "Press Enter"
         "back" -> "Back"
         "home" -> "Home"
+        "recents" -> "Recents"
+        "draw_shape" -> "Draw ${d.shape.ifBlank { "shape" }}"
+        "take_photo" -> "Take Photo"
+        "switch_camera" -> "Switch Camera"
+        "termux_exec" -> "Termux: ${d.text.take(24)}"
+        "highlight" -> "Highlight \"${d.label.take(20)}\""
+        "coach_cue" -> "Cue: ${d.label.take(20)}"
         "wait" -> "Wait"
         "done" -> "Done"
         "ask" -> "Question"
@@ -338,10 +476,13 @@ class AgentLoop(
         _steps.value = _steps.value + step
     }
 
-    private fun setSpecialistWorking(agentId: String, latencyMs: Long) {
+    private fun activeAgentCount(): Int {
+        return _specialists.value.count { it.status == "WORKING" }.coerceAtLeast(if (_isRunning.value) 1 else 0)
+    }
+
+    private fun setMultipleSpecialistsWorking(activeIds: Set<String>) {
         _specialists.value = _specialists.value.map {
-            if (it.id == agentId) it.copy(status = "WORKING", lastLatencyMs = if (latencyMs > 0) latencyMs else it.lastLatencyMs)
-            else it.copy(status = "IDLE")
+            if (it.id in activeIds) it.copy(status = "WORKING") else it.copy(status = "IDLE")
         }
     }
 
@@ -356,30 +497,10 @@ class AgentLoop(
         _specialists.value = _specialists.value.map { it.copy(status = "IDLE") }
     }
 
-    private fun playTick() {
-        try {
-            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 45)
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 55)
-            tone.release()
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun playChime(done: Boolean) {
-        try {
-            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60)
-            tone.startTone(
-                if (done) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK,
-                110
-            )
-            tone.release()
-        } catch (_: Exception) {
-        }
-    }
-
     companion object {
         const val MAX_STEPS = 10
         const val SETTLE_DELAY_MS = 650L
+        val BLOCKER_BACKOFF_MS = listOf(250L, 600L, 1100L)
 
         private fun defaultSpecialists() = listOf(
             SpecialistStatus(id = "screen", name = "Screen Pilot"),
