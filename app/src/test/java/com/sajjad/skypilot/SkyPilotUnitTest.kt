@@ -223,7 +223,7 @@ class SkyPilotUnitTest {
     fun apiKeyPool_raceTopTwoPrefersFastBackupWhenPrimaryStalls() = runBlocking {
         val pool = ApiKeyPool.inMemory()
         val primary = pool.addKey("Primary", ApiProvider.GOOGLE_AI, "AIzaSyPrimary12345678901234")
-        val backup = pool.addKey("Backup", ApiProvider.GROQ, "gsk_backup_123456789012345")
+        pool.addKey("Backup", ApiProvider.GROQ, "gsk_backup_123456789012345")
 
         val winner = pool.raceTopTwo(hedgeDelayMs = 40L) { key ->
             if (key.id == primary.id) {
@@ -440,10 +440,10 @@ class SkyPilotUnitTest {
     @Test
     fun appMatcher_fuzzyMatchesEnglishAndPersianAndPackages() {
         val apps = listOf(
-            LaunchableAppCandidate("Instagram", "com.instagram.android"),
-            LaunchableAppCandidate("Telegram", "org.telegram.messenger"),
-            LaunchableAppCandidate("Termux", "com.termux"),
-            LaunchableAppCandidate("Camera", "com.android.camera2")
+            LaunchableAppCandidate(packageName = "com.instagram.android", label = "Instagram"),
+            LaunchableAppCandidate(packageName = "org.telegram.messenger", label = "Telegram"),
+            LaunchableAppCandidate(packageName = "com.termux", label = "Termux"),
+            LaunchableAppCandidate(packageName = "com.android.camera2", label = "Camera")
         )
         assertEquals("org.telegram.messenger", AppMatcher.pickBestApp("tele", apps)?.packageName)
         assertEquals("com.termux", AppMatcher.pickBestApp("com.termux", apps)?.packageName)

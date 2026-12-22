@@ -623,14 +623,6 @@ class MainActivity : ComponentActivity() {
         onSubmitGoal: (String) -> Unit
     ) {
         var inputText by remember { mutableStateOf("") }
-        val orbColor by animateColorAsState(
-            targetValue = when {
-                isRunning -> RedStop
-                isListening -> CyanAccent
-                else -> CyanSoft
-            },
-            label = "orbColor"
-        )
 
         Column(
             modifier = Modifier

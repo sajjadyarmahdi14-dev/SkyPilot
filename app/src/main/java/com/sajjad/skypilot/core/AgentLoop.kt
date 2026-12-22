@@ -336,7 +336,7 @@ class AgentLoop(
                     val executed = if (decision.action == "batch" && decision.batch.isNotEmpty()) {
                         executeBatch(goal, decision.batch, step, history)
                     } else {
-                        executeAction(decision, step)
+                        executeAction(decision)
                     }
 
                     if (!executed && decision.action != "wait") {
@@ -401,7 +401,7 @@ class AgentLoop(
             }
             val subTitle = formatStepTitle(sub)
             hudController.showPill(subTitle, "RUN", true, activeAgentCount())
-            val ok = executeAction(sub, step)
+            val ok = executeAction(sub)
             history.add("Batch ${idx + 1}/${subActions.size}: $subTitle -> ok=$ok")
             if (!ok && sub.action != "wait") {
                 allOk = false
@@ -422,7 +422,7 @@ class AgentLoop(
         val notifCtx: String
     )
 
-    private suspend fun executeAction(decision: AgentDecision, step: Int): Boolean {
+    private suspend fun executeAction(decision: AgentDecision): Boolean {
         val service = ScreenAgentService.instance
         val onTapVisual: (Float, Float) -> Unit = { x, y -> hudController.animateTap(x, y) }
         val onSwipeVisual: (Float, Float, Float, Float) -> Unit = { x1, y1, x2, y2 ->
