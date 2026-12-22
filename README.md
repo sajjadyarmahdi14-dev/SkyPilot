@@ -1,15 +1,34 @@
-# SkyPilot v2.1.0 — Universal Pixel Vision & Free-Model Auto-Discovery
+# Jarvis (جارویس) v3.0.0 — Android AI Phone Agent
 
-Brand-new, zero-legacy Android Kotlin + Jetpack Compose autonomous agent (`com.sajjad.skypilot`, `versionCode = 3`, `versionName = "2.1.0"`).
+**Version:** `3.0.0` (`versionCode = 5`) · **Package:** `com.sajjad.skypilot` (kept unchanged for seamless GitHub Actions & repo drop-in)
 
-## What's New in v2.1.0
-- **Universal Pixel Vision (`ScreenAgentService.kt`):** On Android 11+ (API 30+), automatically captures a compressed `720px` / `65%` JPEG screenshot via `AccessibilityService.takeScreenshot(...)` when the Accessibility tree has sparse/unlabeled nodes (`< 6` labeled nodes, e.g., video editors, games, canvases) or when the user asks a visual question (`"what do you see"`, `"this"`, `"این چیه"`). Attached natively as `image_url` data URL (OpenAI-compatible) or `inline_data` (Google Gemini).
-- **Dynamic Free-Model Auto-Discovery & Auto-Switch (`ApiKeyPool.kt` + `AgentClient.kt`):**
-  - **OpenRouter:** `GET /api/v1/models` filtering `:free` / zero-pricing models, ranking vision-capable + fast models first.
-  - **Google AI:** `GET /v1beta/models?key=...` filtering `generateContent`-capable `gemini-*` flash/pro models.
-  - **Groq / Custom:** `GET /models`.
-  - **Setup UI:** `Search Free Models` and `Auto-Pick Best Free` buttons right inside the **Multi-Key API Pool** card, plus automatic rotation across both saved keys AND discovered free models on HTTP `429`/`5xx`/timeouts.
-- **Real Multi-Agent Coordination (`AgentLoop.kt`):** Parallel `coroutineScope`/`async` gathering across **Screen Pilot**, **Memory**, and **Chat** (notifications/emails) before each LLM decision, driving live status updates across all 4 Agent cards.
+## What's New in v3.0.0
+1. **Jarvis (`جارویس`) Brand & Persona**
+   - Full UI, launcher label, Dynamic Island, Spotlight, notifications, and system prompt renamed to **Jarvis (`جارویس`)**.
+2. **Hands-Free Voice Wake Word & Dismiss Word**
+   - Toggleable Android 14+ `WakeWordService` (`foregroundServiceType="microphone"`).
+   - **Wake:** `"جارویس"` / `"هی جارویس"` / `"Jarvis"` / `"Hey Jarvis"` (supports inline commands like `"جارویس دوربین رو باز کن"`).
+   - **Dismiss / Close:** `"جارویس ببند"` / `"خاموش شو"` / `"Jarvis close"` / `"Jarvis stop"` — stops task/TTS and hides overlays immediately.
+   - Instant one-tap alternatives: edge-snapping **Floating Mic Orb** (tap = listen, **long-press** = floating command bar) + **Quick Settings Tile**.
+3. **Unlimited Natural Conversation (No `1/10` Counter!)**
+   - Completely removed `1/10` step badges from Dynamic Island, Home timeline, and Spotlight.
+   - Sliding multi-turn `conversationHistory` keeps natural chat continuous with no 10-turn cutoff (only a silent internal anti-loop safety cap).
+4. **Fast Brain, Multi-Action Batching & Bulletproof Free Models**
+   - Multi-action `batch` & `scroll` support, pooled HTTP keep-alive `OkHttpClient`, hedged race across top 2 keys/models.
+   - Strict non-chat exclusion in `discoverFreeModels` (`lyria`, `music`, `audio`, `tts`, `whisper`, `speech`, `embed`, `rerank`, `moderation`, `guard`, `imagen`, `dall-e`, `flux`, `sdxl`, `video`, `veo`, `sora`, requiring `"text"` in `output_modalities`).
+   - Safe `optNonNullString` rejects `JSONObject.NULL`, literal `"null"`, and blank strings.
+   - Ranks `gemma-4` > `gemma-3` > `gemini` > `qwen` > `llama` > `mistral` above `nemotron`.
+5. **Skydive-Grade Living UI & 4 Real Parallel Agents**
+   - Animated breathing `LivingVoiceOrb`, `StarterChipsRow`, `ExpandableStepCard`, `SelectableErrorCard`, `statusBarsPadding()` / `navigationBarsPadding()`.
+   - Real concurrent `coroutineScope`/`async` orchestration of **Screen Pilot**, **Vision & UI Analyst**, **Memory & Context**, and **Chat & Notifications**.
+   - Universal Pixel Vision (`android:canTakeScreenshot="true"`, API 30+), Clipboard+`ACTION_PASTE` typing fallback, `AppMatcher` fuzzy matching, Wake-on-LAN, Termux bridge, `DrawShapes` (`Paint.Cap.ROUND` only), `SfxEngine`.
+6. **Diagnostics & Tests**
+   - Per-key `Test Key` button with exact HTTP code/latency/error, accurate `READY`/`COOLDOWN`/`ERROR` badges, full untruncated selectable error card.
+   - **28 pure-JVM unit tests** in `SkyPilotUnitTest.kt`.
 
 ## Build via GitHub Actions
-Push the contents of `skypilot-android/` to GitHub and open **Actions** → **Build SkyPilot APK**. The workflow runs `./gradlew :app:testDebugUnitTest :app:assembleDebug` and uploads **`SkyPilot-debug-apk`**.
+Push the `skypilot-android/` folder contents to your repository. `.github/workflows/build-apk.yml` automatically runs:
+```bash
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
+and uploads the APK artifact (`SkyPilot-debug-apk`).

@@ -1,5 +1,6 @@
 package com.sajjad.skypilot.core
 
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -8,6 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class AgentDecision(
@@ -23,7 +25,9 @@ data class AgentDecision(
     val app: String = "",
     val shape: String = "",
     val radius: Int = 160,
-    val agent: String = "screen"
+    val agent: String = "screen",
+    val waitMs: Long = 0L,
+    val batch: List<AgentDecision> = emptyList()
 )
 
 data class AgentCallResult(
@@ -33,15 +37,18 @@ data class AgentCallResult(
     val latencyMs: Long
 )
 
+data class KeyTestResult(
+    val ok: Boolean,
+    val httpCode: Int?,
+    val latencyMs: Long,
+    val message: String
+)
+
 class AgentClient(
     private val keyPool: ApiKeyPool,
     private val httpClient: OkHttpClient = defaultHttpClient()
 ) {
 
-    /**
-     * Discovers free/available models directly from the provider's live `/models` endpoint,
-     * ranking vision-capable + fast reasoning models first.
-     */
     fun discoverFreeModels(
         provider: ApiProvider,
         apiKey: String,
@@ -55,13 +62,49 @@ class AgentClient(
         httpClient.newCall(reqBuilder.build()).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw HttpStatusException(response.code, extractErrorMessage(response.code, body))
+                throw HttpStatusException(response.code, formatHttpError(response.code, body))
             }
             return when (provider) {
                 ApiProvider.OPENROUTER -> parseOpenRouterFreeModels(body)
                 ApiProvider.GOOGLE_AI -> parseGoogleAiModels(body)
                 ApiProvider.GROQ, ApiProvider.CUSTOM -> parseOpenAiModels(body)
             }
+        }
+    }
+
+    fun testKey(key: ApiKeyEntry): KeyTestResult {
+        val startMs = System.currentTimeMillis()
+        val pingPrompt = """Reply ONLY JSON: {"say":"OK","action":"done","agent":"chat"}"""
+        return try {
+            val raw = when (key.provider) {
+                ApiProvider.GOOGLE_AI -> callGeminiNative(key, key.model, pingPrompt, null)
+                ApiProvider.OPENROUTER, ApiProvider.GROQ, ApiProvider.CUSTOM ->
+                    callOpenAiCompatible(key, key.model, pingPrompt, null)
+            }
+            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            keyPool.recordSuccess(key.id, latencyMs)
+            val preview = sanitizeSay(parseDecision(raw).say).ifBlank { "OK" }
+            KeyTestResult(
+                ok = true,
+                httpCode = 200,
+                latencyMs = latencyMs,
+                message = "HTTP 200 · ${latencyMs} ms · $preview"
+            )
+        } catch (e: HttpStatusException) {
+            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val msg = e.message ?: "HTTP ${e.code}"
+            keyPool.recordFailure(key.id, e.code, msg, latencyMs)
+            KeyTestResult(ok = false, httpCode = e.code, latencyMs = latencyMs, message = msg)
+        } catch (e: SocketTimeoutException) {
+            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val msg = "Timeout after ${latencyMs} ms"
+            keyPool.recordFailure(key.id, null, msg, latencyMs)
+            KeyTestResult(ok = false, httpCode = null, latencyMs = latencyMs, message = msg)
+        } catch (e: Exception) {
+            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val msg = e.message ?: "Request failed"
+            keyPool.recordFailure(key.id, null, msg, latencyMs)
+            KeyTestResult(ok = false, httpCode = null, latencyMs = latencyMs, message = msg)
         }
     }
 
@@ -83,7 +126,7 @@ class AgentClient(
                 } else {
                     key.model
                 }
-                executeSingle(key, modelId, userPrompt, screenshotBase64)
+                executeSingleWithFallback(key, modelId, userPrompt, screenshotBase64)
             }
         } catch (_: Exception) {
             decide(goal, screenJson, history, memoryContext, notificationContext, screenshotBase64)
@@ -109,7 +152,7 @@ class AgentClient(
 
         for (candidate in candidates) {
             try {
-                return executeSingle(candidate.key, candidate.modelId, userPrompt, screenshotBase64)
+                return executeSingleWithFallback(candidate.key, candidate.modelId, userPrompt, screenshotBase64)
             } catch (e: Exception) {
                 lastError = e
                 keyPool.rotateModelForKey(candidate.key.id, preferVision = preferVision)
@@ -120,6 +163,24 @@ class AgentClient(
             "All API keys and fallback models failed. Last error: ${lastError?.message ?: "unknown"}",
             lastError
         )
+    }
+
+    private fun executeSingleWithFallback(
+        key: ApiKeyEntry,
+        modelId: String,
+        userPrompt: String,
+        screenshotBase64: String?
+    ): AgentCallResult {
+        return try {
+            executeSingle(key, modelId, userPrompt, screenshotBase64)
+        } catch (e: HttpStatusException) {
+            val canRetryTextOnly = !screenshotBase64.isNullOrBlank() && e.code in setOf(400, 404, 422)
+            if (canRetryTextOnly) {
+                executeSingle(key, modelId, userPrompt, null)
+            } else {
+                throw e
+            }
+        }
     }
 
     private fun executeSingle(
@@ -145,13 +206,16 @@ class AgentClient(
                 latencyMs = latencyMs
             )
         } catch (e: HttpStatusException) {
-            keyPool.recordFailure(key.id, e.code, e.message ?: "HTTP ${e.code}")
+            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            keyPool.recordFailure(key.id, e.code, e.message ?: "HTTP ${e.code}", latencyMs)
             throw e
         } catch (e: SocketTimeoutException) {
-            keyPool.recordFailure(key.id, null, "Request timeout")
+            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            keyPool.recordFailure(key.id, null, "Request timeout (${latencyMs} ms)", latencyMs)
             throw e
         } catch (e: Exception) {
-            keyPool.recordFailure(key.id, null, e.message ?: "Request failed")
+            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            keyPool.recordFailure(key.id, null, e.message ?: "Request failed", latencyMs)
             throw e
         }
     }
@@ -182,7 +246,7 @@ class AgentClient(
         val payload = JSONObject().apply {
             put("model", modelId)
             put("temperature", 0.1)
-            put("max_tokens", 360)
+            put("max_tokens", 400)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system")
@@ -203,18 +267,19 @@ class AgentClient(
 
         if (key.provider == ApiProvider.OPENROUTER) {
             requestBuilder.addHeader("HTTP-Referer", "https://github.com/skypilot-android")
-            requestBuilder.addHeader("X-Title", "SkyPilot Android")
+            requestBuilder.addHeader("X-Title", "Jarvis (جارویس) Android")
         }
 
         httpClient.newCall(requestBuilder.build()).execute().use { response ->
             val bodyText = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw HttpStatusException(response.code, extractErrorMessage(response.code, bodyText))
+                throw HttpStatusException(response.code, formatHttpError(response.code, bodyText))
             }
-            val json = JSONObject(bodyText)
-            val choices = json.optJSONArray("choices")
-            val message = choices?.optJSONObject(0)?.optJSONObject("message")
-            return message?.optString("content").orEmpty()
+            val extracted = extractOpenAiMessageText(bodyText)
+            if (extracted.isBlank()) {
+                throw IOException("Empty model response for $modelId")
+            }
+            return extracted
         }
     }
 
@@ -250,7 +315,7 @@ class AgentClient(
             }))
             put("generationConfig", JSONObject().apply {
                 put("temperature", 0.1)
-                put("maxOutputTokens", 360)
+                put("maxOutputTokens", 400)
                 put("responseMimeType", "application/json")
             })
         }
@@ -264,7 +329,7 @@ class AgentClient(
         httpClient.newCall(request).execute().use { response ->
             val bodyText = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw HttpStatusException(response.code, extractErrorMessage(response.code, bodyText))
+                throw HttpStatusException(response.code, formatHttpError(response.code, bodyText))
             }
             val json = JSONObject(bodyText)
             val candidates = json.optJSONArray("candidates")
@@ -282,38 +347,23 @@ class AgentClient(
         notificationContext: String,
         hasScreenshot: Boolean
     ): String {
-        val safeGoal = SafetyGuard.redact(goal)
-        val safeScreen = SafetyGuard.redact(screenJson)
         val sb = StringBuilder()
-        sb.append("USER_GOAL: ").append(safeGoal).append('\n')
+        sb.append("GOAL: ").append(SafetyGuard.redact(goal)).append('\n')
         if (hasScreenshot) {
-            sb.append("PIXEL_VISION: Live JPEG screenshot attached. Use visual layout + pixel coordinates when UI-tree nodes are sparse.\n")
+            sb.append("VISION: Screenshot attached. Use pixel (x,y) if UI nodes are sparse.\n")
         }
         if (history.isNotEmpty()) {
-            sb.append("RECENT_STEPS:\n")
-            history.takeLast(6).forEach { sb.append("- ").append(it).append('\n') }
+            sb.append("STEPS:\n")
+            history.takeLast(5).forEach { sb.append("- ").append(it).append('\n') }
         }
         if (memoryContext.isNotBlank()) {
             sb.append("MEMORY:\n").append(SafetyGuard.redact(memoryContext)).append('\n')
         }
         if (notificationContext.isNotBlank()) {
-            sb.append("RECENT_NOTIFICATIONS_AND_EMAILS:\n").append(SafetyGuard.redact(notificationContext)).append('\n')
+            sb.append("NOTIFICATIONS:\n").append(SafetyGuard.redact(notificationContext)).append('\n')
         }
-        sb.append("LIVE_SCREEN_JSON:\n").append(safeScreen)
+        sb.append("SCREEN:\n").append(SafetyGuard.redact(screenJson))
         return sb.toString()
-    }
-
-    private fun extractErrorMessage(code: Int, body: String): String {
-        return try {
-            val obj = JSONObject(body)
-            val errObj = obj.optJSONObject("error")
-            val msg = errObj?.optString("message")?.ifBlank { null }
-                ?: obj.optString("message").ifBlank { null }
-                ?: "HTTP $code"
-            "HTTP $code: ${msg.take(100)}"
-        } catch (_: Exception) {
-            "HTTP $code"
-        }
     }
 
     private class HttpStatusException(val code: Int, message: String) : IOException(message)
@@ -322,32 +372,91 @@ class AgentClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val VALID_ACTIONS = setOf(
             "tap", "tap_label", "long_press", "double_tap",
-            "swipe", "drag", "type", "press_enter",
+            "swipe", "drag", "scroll", "type", "press_enter",
             "open_app", "open_url", "back", "home", "recents",
             "draw_shape", "take_photo", "switch_camera",
             "termux_exec", "highlight", "coach_cue",
-            "wait", "done", "ask"
+            "wait", "batch", "done", "ask"
         )
-        private val VALID_AGENTS = setOf("screen", "chat", "code", "memory")
+        private val VALID_AGENTS = setOf("screen", "vision", "chat", "memory", "code")
+
+        private val EXCLUDED_NON_CHAT_TOKENS = listOf(
+            "lyria", "music", "audio", "tts", "whisper", "speech",
+            "embed", "embedding", "rerank", "moderation", "guard",
+            "imagen", "image-gen", "dall-e", "flux", "sdxl", "stable-diffusion",
+            "video", "veo", "sora"
+        )
 
         private val BRACKET_TAG_REGEX = Regex("""\[[A-Za-z0-9_:\-/ ]{2,40}\]""")
         private val CODE_FENCE_REGEX = Regex("""```(?:json)?\s*|\s*```""", RegexOption.IGNORE_CASE)
 
         val SYSTEM_PROMPT = """
-            You are SkyPilot v2.1, a universal, screen-first Android autonomous agent supporting English and Persian (Farsi).
-            Reply with ONLY a single valid JSON object matching this exact schema (no markdown, no prose, no tags):
-            {"say":"short human text","action":"tap|tap_label|long_press|double_tap|swipe|drag|type|press_enter|open_app|open_url|back|home|recents|draw_shape|take_photo|switch_camera|termux_exec|highlight|coach_cue|wait|done|ask","x":0,"y":0,"x2":0,"y2":0,"direction":"","text":"","label":"","app":"","shape":"","radius":160,"agent":"screen|chat|code|memory"}
-            Universal Rules:
-            - Operate ANY app generically by combining LIVE_SCREEN_JSON node bounds and attached live pixel screenshots (scaled to the screen's width/height).
-            - On sparse or custom-canvas UIs (video editors, games, sketch apps), locate buttons visually in the screenshot and return exact (x,y) coordinates for tap/long_press/drag/swipe.
-            - Prefer "tap_label" when a clear text/contentDescription node exists; otherwise use "tap" with (x,y).
-            - Prefer "open_app" with "app" when target app is not open yet, or "open_url" with "text" set to the URL.
-            - Use "draw_shape" with "shape" ("circle"|"square"|"triangle"|"heart"|"star"|"line") and center (x,y) inside drawing surfaces.
-            - Use "termux_exec" with "text" containing the shell command to run inside Termux (agent="code").
-            - Use "highlight" or "coach_cue" with "label" and (x,y) to point the user to any element without tapping it.
-            - For email/notification questions, answer immediately with action="done" using RECENT_NOTIFICATIONS_AND_EMAILS.
-            - Keep "say" brief, natural, in the user's language (English or Persian), with zero JSON or bracket tags.
+            You are Jarvis (جارویس) v3.0, a fast universal Android agent (EN/FA). Output ONLY one JSON object, never null for "say".
+            Actions: tap, tap_label, long_press, double_tap, swipe, drag, scroll, type, press_enter, open_app, open_url, back, home, recents, draw_shape, take_photo, switch_camera, termux_exec, highlight, coach_cue, wait, batch, done, ask.
+            Single: {"say":"...","action":"...","x":0,"y":0,"x2":0,"y2":0,"direction":"","text":"","label":"","app":"","shape":"","radius":160,"wait_ms":0,"agent":"screen|vision|chat|memory|code"}
+            Batch (preferred for multi-step goals): {"say":"Opening camera and taking photo.","action":"batch","steps":[{"action":"open_app","app":"Camera"},{"action":"wait","wait_ms":900},{"action":"take_photo"}]}
+            Examples:
+            "open camera" -> {"say":"Opening camera.","action":"open_app","app":"Camera","agent":"screen"}
+            "tap Video" -> {"say":"Tapping Video.","action":"tap_label","label":"Video","agent":"screen"}
+            "hey" -> {"say":"Hello! How can I help you?","action":"done","agent":"chat"}
         """.trimIndent()
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(5, 30, TimeUnit.SECONDS))
+            .retryOnConnectionFailure(true)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(24, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+
+        fun formatHttpError(code: Int, body: String): String {
+            return try {
+                val obj = JSONObject(body)
+                val errObj = obj.optJSONObject("error")
+                val msg = optNonNullString(errObj ?: JSONObject(), "message")
+                    .ifBlank { optNonNullString(obj, "message") }
+                    .ifBlank { body.trim().ifBlank { "HTTP $code" } }
+                "HTTP $code: ${msg.take(380)}"
+            } catch (_: Exception) {
+                val clean = body.trim().replace(Regex("""\s+"""), " ")
+                if (clean.isNotBlank()) "HTTP $code: ${clean.take(380)}" else "HTTP $code"
+            }
+        }
+
+        fun extractOpenAiMessageText(bodyText: String): String {
+            return try {
+                val json = JSONObject(bodyText)
+                val choices = json.optJSONArray("choices") ?: return ""
+                val message = choices.optJSONObject(0)?.optJSONObject("message") ?: return ""
+                val content = optNonNullString(message, "content")
+                if (content.isNotEmpty()) return content
+
+                val reasoning = optNonNullString(message, "reasoning", "reasoning_content")
+                if (reasoning.isNotEmpty()) {
+                    extractJsonObject(reasoning)?.let { return it }
+                    return reasoning
+                }
+                ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        fun optNonNullString(obj: JSONObject, vararg keys: String): String {
+            for (key in keys) {
+                if (!obj.has(key) || obj.isNull(key)) continue
+                val value = obj.optString(key, "").trim()
+                if (value.isNotEmpty() && !value.equals("null", ignoreCase = true)) {
+                    return value
+                }
+            }
+            return ""
+        }
+
+        fun isExcludedNonChatModel(id: String, name: String = "", description: String = ""): Boolean {
+            val combined = "$id $name $description".lowercase(Locale.ROOT)
+            return EXCLUDED_NON_CHAT_TOKENS.any { token -> combined.contains(token) }
+        }
 
         fun buildModelsUrl(provider: ApiProvider, apiKey: String, baseUrl: String): String {
             return when (provider) {
@@ -366,10 +475,6 @@ class AgentClient(
             }
         }
 
-        /**
-         * Parses OpenRouter `GET /api/v1/models` JSON, keeping ONLY `:free` or zero-priced models,
-         * and ranking vision-capable + fast models first.
-         */
         fun parseOpenRouterFreeModels(rawJson: String): List<DiscoveredModel> {
             val out = mutableListOf<DiscoveredModel>()
             val arr = try {
@@ -380,8 +485,30 @@ class AgentClient(
 
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id", "").trim()
+                val id = optNonNullString(obj, "id")
                 if (id.isEmpty()) continue
+                val name = optNonNullString(obj, "name").ifBlank { id }
+                val description = optNonNullString(obj, "description")
+
+                if (isExcludedNonChatModel(id, name, description)) continue
+
+                val arch = obj.optJSONObject("architecture")
+                val outputModalities = arch?.optJSONArray("output_modalities")
+                if (outputModalities != null && outputModalities.length() > 0) {
+                    var hasTextOutput = false
+                    for (j in 0 until outputModalities.length()) {
+                        if (outputModalities.optString(j).equals("text", ignoreCase = true)) {
+                            hasTextOutput = true
+                            break
+                        }
+                    }
+                    if (!hasTextOutput) continue
+                }
+
+                val modality = arch?.optString("modality", "").orEmpty().lowercase(Locale.ROOT)
+                if (modality.contains("->") && !modality.substringAfter("->").contains("text")) {
+                    continue
+                }
 
                 val pricing = obj.optJSONObject("pricing")
                 val promptPrice = pricing?.optString("prompt", "")?.toDoubleOrNull()
@@ -390,15 +517,12 @@ class AgentClient(
                     (promptPrice == 0.0 && completionPrice == 0.0)
                 if (!isFree) continue
 
-                val arch = obj.optJSONObject("architecture")
-                val modality = arch?.optString("modality", "").orEmpty().lowercase()
-                val inputModalities = arch?.optJSONArray("input_modalities")?.toString().orEmpty().lowercase()
+                val inputModalities = arch?.optJSONArray("input_modalities")?.toString().orEmpty().lowercase(Locale.ROOT)
                 val supportsVision = modality.contains("image") ||
                     inputModalities.contains("image") ||
                     ApiKeyPool.isLikelyVisionModel(id)
 
                 val score = scoreModel(id, supportsVision, isFree = true)
-                val name = obj.optString("name", id).ifBlank { id }
                 out.add(
                     DiscoveredModel(
                         id = id,
@@ -412,9 +536,6 @@ class AgentClient(
             return out.sortedByDescending { it.score }
         }
 
-        /**
-         * Parses Google AI `GET /v1beta/models` JSON, keeping `generateContent`-capable `gemini-*` models.
-         */
         fun parseGoogleAiModels(rawJson: String): List<DiscoveredModel> {
             val out = mutableListOf<DiscoveredModel>()
             val arr = try {
@@ -425,32 +546,30 @@ class AgentClient(
 
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val rawName = obj.optString("name", "").trim()
+                val rawName = optNonNullString(obj, "name")
                 val id = rawName.removePrefix("models/")
-                if (!id.lowercase().startsWith("gemini-")) continue
+                val displayName = optNonNullString(obj, "displayName").ifBlank { id }
+                val description = optNonNullString(obj, "description")
+
+                if (!id.lowercase(Locale.ROOT).startsWith("gemini-")) continue
+                if (isExcludedNonChatModel(id, displayName, description)) continue
 
                 val methods = obj.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
                 if (!methods.contains("generateContent")) continue
 
-                val displayName = obj.optString("displayName", id).ifBlank { id }
-                val supportsVision = true
-                val score = scoreModel(id, supportsVision = supportsVision, isFree = true)
                 out.add(
                     DiscoveredModel(
                         id = id,
                         displayName = displayName,
                         isFree = true,
-                        supportsVision = supportsVision,
-                        score = score
+                        supportsVision = true,
+                        score = scoreModel(id, supportsVision = true, isFree = true)
                     )
                 )
             }
             return out.sortedByDescending { it.score }
         }
 
-        /**
-         * Parses standard OpenAI-compatible `GET /models` JSON (Groq / Custom).
-         */
         fun parseOpenAiModels(rawJson: String): List<DiscoveredModel> {
             val out = mutableListOf<DiscoveredModel>()
             val arr = try {
@@ -461,22 +580,18 @@ class AgentClient(
 
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id", "").trim()
-                if (id.isEmpty()) continue
-                val lower = id.lowercase()
-                if (lower.contains("whisper") || lower.contains("embed") || lower.contains("tts") || lower.contains("guard")) {
-                    continue
-                }
+                val id = optNonNullString(obj, "id")
+                if (id.isEmpty() || isExcludedNonChatModel(id)) continue
+
                 val supportsVision = ApiKeyPool.isLikelyVisionModel(id)
-                val isFree = lower.contains(":free")
-                val score = scoreModel(id, supportsVision = supportsVision, isFree = isFree)
+                val isFree = id.lowercase(Locale.ROOT).contains(":free")
                 out.add(
                     DiscoveredModel(
                         id = id,
                         displayName = id,
                         isFree = isFree,
                         supportsVision = supportsVision,
-                        score = score
+                        score = scoreModel(id, supportsVision = supportsVision, isFree = isFree)
                     )
                 )
             }
@@ -484,30 +599,31 @@ class AgentClient(
         }
 
         private fun scoreModel(id: String, supportsVision: Boolean, isFree: Boolean): Int {
-            val lower = id.lowercase()
+            val lower = id.lowercase(Locale.ROOT)
             var score = 0
             if (isFree) score += 20
-            if (supportsVision) score += 50
-            if (lower.contains("flash")) score += 25
-            if (lower.contains("gemini-2")) score += 15
-            if (lower.contains("pro")) score += 10
-            if (lower.contains("llama-3.3") || lower.contains("qwen") || lower.contains("r1")) score += 8
-            if (lower.contains("mini") || lower.contains("lite")) score += 5
-            if (lower.contains("thinking") || lower.contains("experimental")) score += 2
+            if (supportsVision) score += 45
+            if (lower.contains("gemma-4")) score += 34
+            else if (lower.contains("gemma-3")) score += 28
+            else if (lower.contains("gemma")) score += 24
+            if (lower.contains("gemini")) score += 26
+            if (lower.contains("flash")) score += 18
+            if (lower.contains("qwen") && lower.contains("vl")) score += 24
+            else if (lower.contains("qwen")) score += 14
+            if (lower.contains("llama")) score += 16
+            if (lower.contains("mistral")) score += 14
+            if (lower.contains("gemini-2")) score += 10
+            if (lower.contains("it") || lower.contains("instruct")) score += 6
+            if (lower.contains("nemotron")) score -= 12
             return score
         }
-
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .build()
 
         fun sanitizeSay(raw: String): String {
             var cleaned = raw
             cleaned = CODE_FENCE_REGEX.replace(cleaned, " ")
             cleaned = BRACKET_TAG_REGEX.replace(cleaned, " ")
             val trimmed = cleaned.trim()
+            if (trimmed.equals("null", ignoreCase = true)) return ""
             if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
                 return "Done."
             }
@@ -522,6 +638,72 @@ class AgentClient(
             return cleaned.substring(start, end + 1)
         }
 
+        private fun parseSingleObject(obj: JSONObject): AgentDecision {
+            val rawAction = optNonNullString(obj, "action", "tool", "type").lowercase(Locale.ROOT)
+            val action = when (rawAction) {
+                "enter" -> "press_enter"
+                in VALID_ACTIONS -> rawAction
+                else -> "ask"
+            }
+            val rawAgent = optNonNullString(obj, "agent").lowercase(Locale.ROOT)
+            val agent = if (rawAgent in VALID_AGENTS) rawAgent else "screen"
+            val sayRaw = optNonNullString(
+                obj, "say", "message", "question", "reply", "answer", "reason", "summary"
+            )
+            val say = sanitizeSay(sayRaw)
+
+            val batchSteps = mutableListOf<AgentDecision>()
+            val stepsArr = obj.optJSONArray("steps") ?: obj.optJSONArray("actions")
+            if (stepsArr != null) {
+                for (i in 0 until stepsArr.length().coerceAtMost(8)) {
+                    val stepObj = stepsArr.optJSONObject(i) ?: continue
+                    batchSteps.add(parseSingleObject(stepObj))
+                }
+            }
+
+            val finalAction = if (batchSteps.isNotEmpty() && action == "ask") "batch" else action
+
+            return AgentDecision(
+                say = say.ifBlank {
+                    when (finalAction) {
+                        "done" -> "Done."
+                        "ask" -> "Could you clarify what you'd like me to do?"
+                        "batch" -> "Running ${batchSteps.size} steps."
+                        "open_app" -> "Opening app."
+                        "open_url" -> "Opening link."
+                        "tap", "tap_label" -> "Tapping."
+                        "long_press" -> "Holding."
+                        "double_tap" -> "Double tapping."
+                        "swipe", "scroll" -> "Swiping."
+                        "drag" -> "Dragging."
+                        "type" -> "Typing."
+                        "press_enter" -> "Submitting."
+                        "draw_shape" -> "Drawing shape."
+                        "take_photo" -> "Taking photo."
+                        "switch_camera" -> "Switching camera."
+                        "termux_exec" -> "Running command in Termux."
+                        "highlight", "coach_cue" -> "Highlighting element."
+                        "wait" -> "Waiting."
+                        else -> "Working on it."
+                    }
+                },
+                action = finalAction,
+                x = obj.optInt("x", 0),
+                y = obj.optInt("y", 0),
+                x2 = obj.optInt("x2", 0),
+                y2 = obj.optInt("y2", 0),
+                direction = optNonNullString(obj, "direction").lowercase(Locale.ROOT),
+                text = optNonNullString(obj, "text", "command", "url"),
+                label = optNonNullString(obj, "label", "element", "target_label"),
+                app = optNonNullString(obj, "app", "app_name", "package", "target"),
+                shape = optNonNullString(obj, "shape").lowercase(Locale.ROOT),
+                radius = obj.optInt("radius", 160).coerceIn(24, 600),
+                agent = agent,
+                waitMs = obj.optLong("wait_ms", 0L).coerceIn(0L, 5000L),
+                batch = batchSteps
+            )
+        }
+
         fun parseDecision(rawResponse: String): AgentDecision {
             val jsonCandidate = extractJsonObject(rawResponse)
                 ?: return AgentDecision(
@@ -531,51 +713,7 @@ class AgentClient(
                 )
 
             return try {
-                val obj = JSONObject(jsonCandidate)
-                val rawAction = obj.optString("action", "ask").trim().lowercase()
-                val action = when (rawAction) {
-                    "enter" -> "press_enter"
-                    in VALID_ACTIONS -> rawAction
-                    else -> "ask"
-                }
-                val rawAgent = obj.optString("agent", "screen").trim().lowercase()
-                val agent = if (rawAgent in VALID_AGENTS) rawAgent else "screen"
-                val say = sanitizeSay(obj.optString("say", ""))
-
-                AgentDecision(
-                    say = say.ifBlank {
-                        when (action) {
-                            "done" -> "Done."
-                            "open_app" -> "Opening app."
-                            "open_url" -> "Opening link."
-                            "tap", "tap_label" -> "Tapping."
-                            "long_press" -> "Holding."
-                            "double_tap" -> "Double tapping."
-                            "swipe" -> "Swiping."
-                            "drag" -> "Dragging."
-                            "type" -> "Typing."
-                            "press_enter" -> "Submitting."
-                            "draw_shape" -> "Drawing shape."
-                            "take_photo" -> "Taking photo."
-                            "switch_camera" -> "Switching camera."
-                            "termux_exec" -> "Running command in Termux."
-                            "highlight", "coach_cue" -> "Highlighting element."
-                            else -> "Working on it."
-                        }
-                    },
-                    action = action,
-                    x = obj.optInt("x", 0),
-                    y = obj.optInt("y", 0),
-                    x2 = obj.optInt("x2", 0),
-                    y2 = obj.optInt("y2", 0),
-                    direction = obj.optString("direction", "").trim().lowercase(),
-                    text = obj.optString("text", ""),
-                    label = obj.optString("label", "").trim(),
-                    app = obj.optString("app", "").trim(),
-                    shape = obj.optString("shape", "").trim().lowercase(),
-                    radius = obj.optInt("radius", 160).coerceIn(24, 600),
-                    agent = agent
-                )
+                parseSingleObject(JSONObject(jsonCandidate))
             } catch (_: Exception) {
                 AgentDecision(
                     say = sanitizeSay(rawResponse).ifBlank { "Invalid response format." },

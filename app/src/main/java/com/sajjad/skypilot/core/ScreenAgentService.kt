@@ -418,7 +418,7 @@ class ScreenAgentService : AccessibilityService() {
 
         return try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("SkyPilot", text))
+            clipboard.setPrimaryClip(ClipData.newPlainText("Jarvis", text))
             target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         } catch (_: Exception) {
             false

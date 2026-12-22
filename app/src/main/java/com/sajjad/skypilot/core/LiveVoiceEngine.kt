@@ -9,6 +9,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,11 +33,14 @@ class LiveVoiceEngine(
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
 
-    private val _voiceStatus = MutableStateFlow("Tap orb to speak")
+    private val _voiceStatus = MutableStateFlow("Tap orb or floating pill to speak")
     val voiceStatus: StateFlow<String> = _voiceStatus.asStateFlow()
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+
+    private val _selectedVoiceName = MutableStateFlow("Default")
+    val selectedVoiceName: StateFlow<String> = _selectedVoiceName.asStateFlow()
 
     private val silenceSubmitRunnable = Runnable {
         val captured = _partialTranscript.value.trim()
@@ -55,11 +59,48 @@ class LiveVoiceEngine(
             tts = TextToSpeech(appContext) { status ->
                 ttsReady = status == TextToSpeech.SUCCESS
                 if (ttsReady) {
-                    tts?.language = Locale.US
+                    configureBestNaturalVoice(Locale.getDefault())
                 }
             }
         } catch (_: Exception) {
             ttsReady = false
+        }
+    }
+
+    /**
+     * Picks the highest-quality natural on-device voice for the target locale
+     * (preferring QUALITY_VERY_HIGH / QUALITY_HIGH local voices) and tunes rate/pitch slightly.
+     */
+    private fun configureBestNaturalVoice(preferredLocale: Locale) {
+        val engine = tts ?: return
+        try {
+            val targetLocale = if (preferredLocale.language == "fa" || preferredLocale.language == "en") {
+                preferredLocale
+            } else {
+                Locale.US
+            }
+            engine.language = targetLocale
+            engine.setSpeechRate(0.96f)
+            engine.setPitch(0.98f)
+
+            val voices = engine.voices ?: return
+            val matching = voices.filter { v ->
+                v.locale.language.equals(targetLocale.language, ignoreCase = true)
+            }
+            val best = matching
+                .sortedWith(
+                    compareByDescending<Voice> { it.quality }
+                        .thenBy { if (it.isNetworkConnectionRequired) 1 else 0 }
+                        .thenBy { if (it.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) == true) 1 else 0 }
+                )
+                .firstOrNull { it.quality >= Voice.QUALITY_NORMAL }
+
+            if (best != null) {
+                engine.voice = best
+                _selectedVoiceName.value = best.name
+            }
+        } catch (_: Exception) {
+            // Keep default engine voice cleanly if device restricts voice enumeration.
         }
     }
 
@@ -105,7 +146,7 @@ class LiveVoiceEngine(
                             if (captured.isNotEmpty()) {
                                 submitTranscript(captured)
                             } else {
-                                _voiceStatus.value = "Tap orb to speak"
+                                _voiceStatus.value = "Tap orb or floating pill to speak"
                             }
                         }
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
@@ -128,7 +169,7 @@ class LiveVoiceEngine(
                         _partialTranscript.value = finalText
                         submitTranscript(finalText)
                     } else {
-                        _voiceStatus.value = "Tap orb to speak"
+                        _voiceStatus.value = "Tap orb or floating pill to speak"
                     }
                 }
 
@@ -185,6 +226,8 @@ class LiveVoiceEngine(
         if (clean.isBlank() || !ttsReady) return
         mainHandler.post {
             try {
+                val hasPersian = clean.any { it in '\u0600'..'\u06FF' }
+                configureBestNaturalVoice(if (hasPersian) Locale("fa", "IR") else Locale.US)
                 _isSpeaking.value = true
                 tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "skypilot_tts")
             } catch (_: Exception) {

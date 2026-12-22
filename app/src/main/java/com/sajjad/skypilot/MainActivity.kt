@@ -55,6 +55,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -102,11 +103,22 @@ import com.sajjad.skypilot.core.MemoryItem
 import com.sajjad.skypilot.core.MemoryStore
 import com.sajjad.skypilot.core.ScreenAgentService
 import com.sajjad.skypilot.core.SfxEngine
+import com.sajjad.skypilot.core.SkyPilotTileService
 import com.sajjad.skypilot.core.SpecialistStatus
 import com.sajjad.skypilot.core.StepLog
 import com.sajjad.skypilot.core.WakeOnLan
 import com.sajjad.skypilot.core.WolPcProfile
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import com.sajjad.skypilot.core.OrbState
+import com.sajjad.skypilot.core.WakeWordService
+import com.sajjad.skypilot.ui.ExpandableStepCard
 import com.sajjad.skypilot.ui.FloatingHudController
+import com.sajjad.skypilot.ui.LivingVoiceOrb
+import com.sajjad.skypilot.ui.SelectableErrorCard
+import com.sajjad.skypilot.ui.StarterChipsRow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -154,6 +166,8 @@ class MainActivity : ComponentActivity() {
     private val wolProfileState = mutableStateOf(WolPcProfile())
     private val discoveredModelsState = mutableStateOf<List<DiscoveredModel>>(emptyList())
     private val discoveryStatusState = mutableStateOf("")
+    private val keyTestStatusMap = mutableStateOf<Map<String, String>>(emptyMap())
+    private val floatingBubbleEnabled = mutableStateOf(true)
 
     private val requestMicLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -183,10 +197,17 @@ class MainActivity : ComponentActivity() {
                 voiceEngine.stopListening()
                 voiceEngine.stopSpeaking()
             },
+            onTapSpeak = {
+                toggleVoiceOrStop()
+            },
             onFollowUp = { _ ->
                 if (micPermissionGranted.value) {
+                    agentLoop.setOrbState(OrbState.LISTENING)
                     voiceEngine.startListening()
                 }
+            },
+            onSubmitCommand = { cmd ->
+                agentLoop.runGoal(cmd)
             }
         )
         agentClient = AgentClient(keyPool)
@@ -204,13 +225,51 @@ class MainActivity : ComponentActivity() {
             onTranscriptReady = { transcript ->
                 hudController.showPill(transcript, "RUN", true, 1)
                 agentLoop.runGoal(transcript)
+                WakeWordService.resumeAfterCommand(this@MainActivity)
             },
             onBargeIn = {
                 agentLoop.stop("Stopped by voice")
             }
         )
 
+        WakeWordService.listener = object : WakeWordService.WakeListener {
+            override fun onWakeWord() {
+                runOnUiThread {
+                    sfxEngine.playWake()
+                    hudController.setBubbleListening(true)
+                    agentLoop.setOrbState(OrbState.LISTENING)
+                    hudController.showPill("Listening...", "LIVE", true, 0)
+                    if (micPermissionGranted.value) {
+                        WakeWordService.pauseForActiveCommand(this@MainActivity)
+                        voiceEngine.startListening()
+                    }
+                }
+            }
+
+            override fun onWakeWithCommand(command: String) {
+                runOnUiThread {
+                    sfxEngine.playWake()
+                    hudController.setBubbleListening(false)
+                    agentLoop.runGoal(command)
+                }
+            }
+
+            override fun onCloseWord(phrase: String) {
+                runOnUiThread {
+                    sfxEngine.playTick()
+                    voiceEngine.stopListening()
+                    voiceEngine.stopSpeaking()
+                    hudController.setBubbleListening(false)
+                    hudController.hideSpotlight()
+                    hudController.hideCommandBar()
+                    hudController.hidePill()
+                    agentLoop.stop("Closed")
+                }
+            }
+        }
+
         refreshState()
+        handleWakeIntent(intent)
 
         setContent {
             MaterialTheme(colorScheme = SkyPilotColorScheme) {
@@ -224,15 +283,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleWakeIntent(intent)
+    }
+
+    private fun handleWakeIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(SkyPilotTileService.EXTRA_START_VOICE, false) == true) {
+            intent.removeExtra(SkyPilotTileService.EXTRA_START_VOICE)
+            window?.decorView?.postDelayed({ toggleVoiceOrStop() }, 200L)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        hudController.setAppInForeground(true)
         refreshState()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        hudController.setAppInForeground(false)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         agentLoop.stop()
         voiceEngine.release()
+        if (WakeWordService.listener != null) WakeWordService.listener = null
         hudController.release()
     }
 
@@ -248,6 +326,11 @@ class MainActivity : ComponentActivity() {
             true
         }
         overlayGranted.value = Settings.canDrawOverlays(this)
+        if (overlayGranted.value && floatingBubbleEnabled.value) {
+            hudController.showFloatingBubble()
+        } else {
+            hudController.hideFloatingBubble()
+        }
         accessibilityConnected.value = ScreenAgentService.isConnected()
         keysState.value = keyPool.listKeys()
         memoryState.value = memoryStore.list()
@@ -320,12 +403,17 @@ class MainActivity : ComponentActivity() {
         val silentMode by agentLoop.silentMode.collectAsState()
         val steps by agentLoop.steps.collectAsState()
         val statusLine by agentLoop.statusLine.collectAsState()
+        val lastError by agentLoop.lastError.collectAsState()
+        val orbState by agentLoop.orbState.collectAsState()
+        val wakeActive by WakeWordService.isActive.collectAsState()
+        val selectedVoice by voiceEngine.selectedVoiceName.collectAsState()
         val specialists by agentLoop.specialists.collectAsState()
         val isListening by voiceEngine.isListening.collectAsState()
         val partialTranscript by voiceEngine.partialTranscript.collectAsState()
         val voiceStatus by voiceEngine.voiceStatus.collectAsState()
 
         Scaffold(
+            modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding(),
             containerColor = BgSlate,
             bottomBar = {
                 NavigationBar(
@@ -372,6 +460,17 @@ class MainActivity : ComponentActivity() {
                         partialTranscript = partialTranscript,
                         voiceStatus = voiceStatus,
                         statusLine = statusLine,
+                        lastError = lastError,
+                        orbState = orbState,
+                        wakeActive = wakeActive,
+                        onToggleWakeWord = { enable ->
+                            if (enable) {
+                                if (micPermissionGranted.value) WakeWordService.start(this@MainActivity)
+                                else requestMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                WakeWordService.stop(this@MainActivity)
+                            }
+                        },
                         steps = steps,
                         onToggleOrb = { toggleVoiceOrStop() },
                         onToggleSilent = { agentLoop.setSilentMode(!silentMode) },
@@ -379,7 +478,7 @@ class MainActivity : ComponentActivity() {
                             if (overlayGranted.value) {
                                 sfxEngine.playDone()
                                 hudController.showSpotlightAnswer(
-                                    "SkyPilot v2.1 Preview",
+                                    "Jarvis · جارویس",
                                     "Pixel Vision + Free-Model Auto-Discovery ready over any app. Supports Copy, Follow-Up, and RTL Persian text."
                                 )
                             } else {
@@ -402,12 +501,23 @@ class MainActivity : ComponentActivity() {
                         micOk = micPermissionGranted.value,
                         notifOk = notifPermissionGranted.value,
                         sfxMuted = silentMode,
+                        floatingBubbleEnabled = floatingBubbleEnabled.value,
+                        selectedVoice = selectedVoice,
+                        keyTestResults = keyTestStatusMap.value,
                         wolProfile = wolProfileState.value,
                         keys = keysState.value,
                         memories = memoryState.value,
                         discoveredModels = discoveredModelsState.value,
                         discoveryStatus = discoveryStatusState.value,
                         onToggleSfxMute = { muted -> agentLoop.setSilentMode(muted) },
+                        onToggleFloatingBubble = { enabled ->
+                            floatingBubbleEnabled.value = enabled
+                            if (enabled && overlayGranted.value) {
+                                hudController.showFloatingBubble()
+                            } else {
+                                hudController.hideFloatingBubble()
+                            }
+                        },
                         onSaveWol = { profile ->
                             WakeOnLan.saveProfile(this@MainActivity, profile)
                             wolProfileState.value = profile
@@ -459,6 +569,18 @@ class MainActivity : ComponentActivity() {
                             keyPool.removeKey(id)
                             keysState.value = keyPool.listKeys()
                         },
+                        onTestKey = { key ->
+                            keyTestStatusMap.value = keyTestStatusMap.value + (key.id to "Testing...")
+                            CoroutineScope(Dispatchers.IO).launch {
+                                val result = agentClient.testKey(key)
+                                withContext(Dispatchers.Main) {
+                                    keysState.value = keyPool.listKeys()
+                                    val prefix = if (result.ok) "OK" else "FAIL"
+                                    keyTestStatusMap.value = keyTestStatusMap.value + (key.id to "$prefix: ${result.message}")
+                                    if (result.ok) sfxEngine.playDone() else sfxEngine.playError()
+                                }
+                            }
+                        },
                         onAddMemory = { text ->
                             memoryStore.add(text)
                             memoryState.value = memoryStore.list()
@@ -490,6 +612,10 @@ class MainActivity : ComponentActivity() {
         partialTranscript: String,
         voiceStatus: String,
         statusLine: String,
+        lastError: String,
+        orbState: OrbState,
+        wakeActive: Boolean,
+        onToggleWakeWord: (Boolean) -> Unit,
         steps: List<StepLog>,
         onToggleOrb: () -> Unit,
         onToggleSilent: () -> Unit,
@@ -520,7 +646,7 @@ class MainActivity : ComponentActivity() {
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "SkyPilot",
+                            text = "Jarvis",
                             color = TextPrimary,
                             fontSize = 22.sp,
                             fontWeight = FontWeight.Bold
@@ -533,7 +659,7 @@ class MainActivity : ComponentActivity() {
                                 .border(1.dp, CyanAccent.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("v2.1.0", color = CyanAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text("جارویس · v3.0.0", color = CyanAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                     Text(
@@ -597,28 +723,43 @@ class MainActivity : ComponentActivity() {
 
             Spacer(Modifier.height(18.dp))
 
-            Box(
-                modifier = Modifier
-                    .size(116.dp)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(orbColor.copy(alpha = 0.5f), BgSlate)
-                        )
+            val haptics = LocalHapticFeedback.current
+            LivingVoiceOrb(
+                state = if (isRunning && orbState == OrbState.IDLE) OrbState.THINKING else orbState,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggleOrb()
+                }
+            )
+
+            Spacer(Modifier.height(6.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (wakeActive) GreenOk.copy(alpha = 0.2f) else SurfaceElevated)
+                        .border(1.dp, if (wakeActive) GreenOk else BorderSlate, RoundedCornerShape(999.dp))
+                        .clickable { onToggleWakeWord(!wakeActive) }
+                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = if (wakeActive) "● Wake: "جارویس" ON" else "○ Wake: "جارویس" OFF",
+                        color = if (wakeActive) GreenOk else TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    .border(2.5.dp, orbColor, CircleShape)
-                    .clickable { onToggleOrb() },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (isRunning) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                    contentDescription = "Talk or Stop",
-                    tint = TextPrimary,
-                    modifier = Modifier.size(42.dp)
-                )
+                }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
+
+            StarterChipsRow(onPick = { prompt ->
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onSubmitGoal(prompt)
+            })
+
+                        Spacer(Modifier.height(10.dp))
 
             Text(
                 text = if (partialTranscript.isNotBlank()) partialTranscript else voiceStatus,
@@ -628,7 +769,15 @@ class MainActivity : ComponentActivity() {
                 overflow = TextOverflow.Ellipsis
             )
 
-            Spacer(Modifier.height(14.dp))
+            if (lastError.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                SelectableErrorCard(
+                    errorText = lastError,
+                    onDismiss = { agentLoop.clearConversation() }
+                )
+            }
+
+                        Spacer(Modifier.height(12.dp))
 
             LazyColumn(
                 modifier = Modifier
@@ -645,7 +794,7 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "Universal Pixel Vision ready — try any app, editor, game, or ask \"what do you see?\" / \"این چیه؟\"",
+                                text = "Say \"جارویس\" or \"Jarvis\" anytime — or \"جارویس ببند\" to close. Unlimited natural chat + Pixel Vision ready.",
                                 color = TextMuted,
                                 fontSize = 13.sp,
                                 modifier = Modifier.padding(14.dp)
@@ -654,7 +803,7 @@ class MainActivity : ComponentActivity() {
                     }
                 } else {
                     items(steps, key = { "${it.stepNumber}-${it.timestampMs}" }) { step ->
-                        StepCard(step)
+                        ExpandableStepCard(step)
                     }
                 }
             }
@@ -668,7 +817,7 @@ class MainActivity : ComponentActivity() {
                 OutlinedTextField(
                     value = inputText,
                     onValueChange = { inputText = it },
-                    placeholder = { Text("Tell SkyPilot what to do...", color = TextMuted) },
+                    placeholder = { Text("Ask Jarvis (جارویس)...", color = TextMuted) },
                     modifier = Modifier.weight(1f),
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
@@ -780,7 +929,7 @@ class MainActivity : ComponentActivity() {
         ) {
             item {
                 Text(
-                    text = "Specialists · v2.1.0",
+                    text = "Agents · جارویس",
                     color = TextPrimary,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold
@@ -800,6 +949,7 @@ class MainActivity : ComponentActivity() {
             items(specialists, key = { it.id }) { spec ->
                 val icon: ImageVector = when (spec.id) {
                     "screen" -> Icons.Rounded.Smartphone
+                    "vision" -> Icons.Rounded.Visibility
                     "code" -> Icons.Rounded.Code
                     "memory" -> Icons.Rounded.Memory
                     else -> Icons.Rounded.Psychology
@@ -839,7 +989,7 @@ class MainActivity : ComponentActivity() {
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "Steps: ${spec.stepCount} · Last: ${spec.lastLatencyMs} ms",
+                                text = "${spec.lastActivity.ifBlank { "Idle" }} · ${spec.lastLatencyMs} ms",
                                 color = TextMuted,
                                 fontSize = 12.sp
                             )
@@ -872,12 +1022,16 @@ class MainActivity : ComponentActivity() {
         micOk: Boolean,
         notifOk: Boolean,
         sfxMuted: Boolean,
+        floatingBubbleEnabled: Boolean,
+        selectedVoice: String,
+        keyTestResults: Map<String, String>,
         wolProfile: WolPcProfile,
         keys: List<ApiKeyEntry>,
         memories: List<MemoryItem>,
         discoveredModels: List<DiscoveredModel>,
         discoveryStatus: String,
         onToggleSfxMute: (Boolean) -> Unit,
+        onToggleFloatingBubble: (Boolean) -> Unit,
         onSaveWol: (WolPcProfile) -> Unit,
         onSendWol: (WolPcProfile) -> Unit,
         onSearchModels: (ApiProvider, String, String, Boolean, (String) -> Unit) -> Unit,
@@ -887,6 +1041,7 @@ class MainActivity : ComponentActivity() {
         onRequestNotif: () -> Unit,
         onAddKey: (String, ApiProvider, String, String, String) -> Unit,
         onRemoveKey: (String) -> Unit,
+        onTestKey: (ApiKeyEntry) -> Unit,
         onAddMemory: (String) -> Unit,
         onDeleteMemory: (String) -> Unit
     ) {
@@ -936,12 +1091,47 @@ class MainActivity : ComponentActivity() {
                         )
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("SFX Mute (Silent Skydive Mode)", color = TextPrimary, fontSize = 14.sp)
-                            Text("Silences AudioTrack cues & spoken narration", color = TextMuted, fontSize = 11.sp)
+                            Text(if (sfxMuted) "Silent Chimes Only (Skydive Mode)" else "Voice Reply Enabled", color = TextPrimary, fontSize = 14.sp)
+                            Text("TTS Voice: $selectedVoice · Toggle to silence narration", color = TextMuted, fontSize = 11.sp)
                         }
                         Switch(
                             checked = sfxMuted,
                             onCheckedChange = onToggleSfxMute,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = BgSlate,
+                                checkedTrackColor = CyanAccent
+                            )
+                        )
+                    }
+                }
+            }
+
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SurfaceSlate),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, BorderSlate, RoundedCornerShape(12.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "Floating Mic Bubble",
+                            tint = CyanAccent
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Floating Mic Bubble", color = TextPrimary, fontSize = 14.sp)
+                            Text("Draggable edge trigger to wake SkyPilot over any app", color = TextMuted, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = floatingBubbleEnabled,
+                            onCheckedChange = onToggleFloatingBubble,
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = BgSlate,
                                 checkedTrackColor = CyanAccent
@@ -1172,45 +1362,70 @@ class MainActivity : ComponentActivity() {
 
             items(keys, key = { it.id }) { key ->
                 val healthy = key.isHealthy()
+                val testNote = keyTestResults[key.id].orEmpty()
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SurfaceSlate),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, BorderSlate, RoundedCornerShape(12.dp))
+                        .border(1.dp, if (healthy) BorderSlate else AmberWarn.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
                 ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${key.label} · ${key.provider.displayName}",
-                                color = TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "${key.maskedKey()} · ${key.model} · ${key.avgLatencyMs} ms",
-                                color = TextMuted,
-                                fontSize = 12.sp
-                            )
-                            if (key.fallbackModels.isNotEmpty()) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${key.fallbackModels.size} fallback model(s) ready",
-                                    color = CyanAccent,
-                                    fontSize = 10.sp
+                                    text = "${key.label} · ${key.provider.displayName}",
+                                    color = TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "${key.maskedKey()} · ${key.model} · ${key.avgLatencyMs} ms",
+                                    color = TextMuted,
+                                    fontSize = 12.sp
+                                )
+                                if (key.fallbackModels.isNotEmpty()) {
+                                    Text(
+                                        text = "${key.fallbackModels.size} fallback model(s) ready",
+                                        color = CyanAccent,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                            }
+                            Text(
+                                text = when { !healthy -> "COOLDOWN"; key.lastError.isNotBlank() -> "ERROR"; else -> "READY" },
+                                color = when { !healthy -> AmberWarn; key.lastError.isNotBlank() -> RedStop; else -> GreenOk },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            IconButton(onClick = { onRemoveKey(key.id) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Remove key", tint = TextMuted)
+                            }
+                        }
+
+                        if (testNote.isNotBlank()) {
+                            SelectionContainer {
+                                Text(
+                                    text = testNote,
+                                    color = if (testNote.startsWith("OK:")) GreenOk else RedStop,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        } else if (key.lastError.isNotBlank()) {
+                            SelectionContainer {
+                                Text(
+                                    text = "Last error: ${key.lastError}",
+                                    color = AmberWarn,
+                                    fontSize = 11.sp
                                 )
                             }
                         }
-                        Text(
-                            text = if (healthy) "READY" else "COOLDOWN",
-                            color = if (healthy) GreenOk else AmberWarn,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        IconButton(onClick = { onRemoveKey(key.id) }) {
-                            Icon(Icons.Rounded.Delete, contentDescription = "Remove key", tint = TextMuted)
+
+                        OutlinedButton(
+                            onClick = { onTestKey(key) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Test Key", color = CyanAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

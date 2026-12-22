@@ -9,13 +9,18 @@ import com.sajjad.skypilot.core.DrawShapes
 import com.sajjad.skypilot.core.LiveVoiceEngine
 import com.sajjad.skypilot.core.LoopGuard
 import com.sajjad.skypilot.core.MemoryStore
+import com.sajjad.skypilot.core.AppMatcher
+import com.sajjad.skypilot.core.LaunchableAppCandidate
 import com.sajjad.skypilot.core.SafetyGuard
+import com.sajjad.skypilot.core.WakeEventType
+import com.sajjad.skypilot.core.WakeWordMatcher
 import com.sajjad.skypilot.core.ScreenAgentService
 import com.sajjad.skypilot.core.SfxEngine
 import com.sajjad.skypilot.core.WakeOnLan
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -276,5 +281,217 @@ class SkyPilotUnitTest {
         assertTrue(LiveVoiceEngine.isBargeInPhrase("بایست"))
         assertTrue(LiveVoiceEngine.isBargeInPhrase("صبر کن"))
         assertFalse(LiveVoiceEngine.isBargeInPhrase("open camera"))
+    }
+
+    @Test
+    fun discoverFreeModels_excludesLyriaMusicAudioImageVideoAndNonTextOutputs() {
+        val openRouterJson = """
+            {
+              "data": [
+                {
+                  "id": "google/lyria-3-pro-preview:free",
+                  "name": "Lyria 3 Pro",
+                  "description": "Music generation model",
+                  "pricing": {"prompt": "0", "completion": "0"},
+                  "architecture": {"modality": "text->audio", "output_modalities": ["audio"]}
+                },
+                {
+                  "id": "nvidia/nemotron-3.5-super-vl:free",
+                  "name": "Nemotron VL Free",
+                  "pricing": {"prompt": "0", "completion": "0"},
+                  "architecture": {"modality": "text+image->text", "output_modalities": ["text"]}
+                },
+                {
+                  "id": "google/gemma-4-26b-a4b-it:free",
+                  "name": "Gemma 4 26B IT Free",
+                  "pricing": {"prompt": "0", "completion": "0"},
+                  "architecture": {"modality": "text+image->text", "output_modalities": ["text"]}
+                },
+                {
+                  "id": "stability/sdxl-turbo:free",
+                  "name": "SDXL Turbo",
+                  "pricing": {"prompt": "0", "completion": "0"},
+                  "architecture": {"modality": "text->image", "output_modalities": ["image"]}
+                },
+                {
+                  "id": "openai/whisper-large:free",
+                  "name": "Whisper Large",
+                  "pricing": {"prompt": "0", "completion": "0"},
+                  "architecture": {"modality": "audio->text", "output_modalities": ["text"]}
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val models = AgentClient.parseOpenRouterFreeModels(openRouterJson)
+        assertFalse(models.any { it.id.contains("lyria") })
+        assertFalse(models.any { it.id.contains("sdxl") })
+        assertFalse(models.any { it.id.contains("whisper") })
+        assertEquals("google/gemma-4-26b-a4b-it:free", models.first().id)
+        assertTrue(models.first().supportsVision)
+    }
+
+    @Test
+    fun extractOpenAiMessageText_handlesReasoningOnlyResponses() {
+        val body = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "content": "",
+                    "reasoning": "Thinking... {\"say\":\"Hello\",\"action\":\"done\",\"agent\":\"chat\"}"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val extracted = AgentClient.extractOpenAiMessageText(body)
+        val parsed = AgentClient.parseDecision(extracted)
+        assertEquals("done", parsed.action)
+        assertEquals("Hello", parsed.say)
+    }
+
+    @Test
+    fun formatHttpError_preservesFullMessageWithoutPrematureTruncation() {
+        val longMsg = "Provider returned error: free tier model requires opt-in in OpenRouter privacy settings and does not support image_url payload"
+        val body = "{\"error\":{\"message\":\"$longMsg\"}}"
+        val formatted = AgentClient.formatHttpError(404, body)
+        assertTrue(formatted.startsWith("HTTP 404: "))
+        assertTrue(formatted.contains("image_url payload"))
+    }
+
+    @Test
+    fun parseDecision_neverSurfacesJsonNullOrLiteralNullString() {
+        val jsonWithNullSay = """{"say":null,"action":"open_app","app_name":"Camera","agent":"screen"}"""
+        val d1 = AgentClient.parseDecision(jsonWithNullSay)
+        assertEquals("open_app", d1.action)
+        assertEquals("Camera", d1.app)
+        assertFalse(d1.say.equals("null", ignoreCase = true))
+        assertTrue(d1.say.isNotBlank())
+
+        val jsonWithLiteralNull = """{"say":"null","tool":"ask","message":"Which app?"}"""
+        val d2 = AgentClient.parseDecision(jsonWithLiteralNull)
+        assertEquals("ask", d2.action)
+        assertFalse(d2.say.equals("null", ignoreCase = true))
+        assertTrue(d2.say.isNotBlank())
+
+        val jsonWithEmptyAsk = """{"say":null,"action":"ask","agent":"chat"}"""
+        val d3 = AgentClient.parseDecision(jsonWithEmptyAsk)
+        assertEquals("ask", d3.action)
+        assertFalse(d3.say.equals("null", ignoreCase = true))
+        assertTrue(d3.say.isNotBlank())
+    }
+
+    @Test
+    fun parseDecision_parsesBatchMultiActionSequence() {
+        val raw = """
+            {
+              "say": "Opening camera and snapping a photo",
+              "action": "batch",
+              "agent": "screen",
+              "steps": [
+                {"action": "open_app", "app": "camera", "wait_ms": 800},
+                {"action": "take_photo"}
+              ]
+            }
+        """.trimIndent()
+        val parsed = AgentClient.parseDecision(raw)
+        assertEquals("batch", parsed.action)
+        assertEquals(2, parsed.batch.size)
+        assertEquals("open_app", parsed.batch[0].action)
+        assertEquals("camera", parsed.batch[0].app)
+        assertEquals(800L, parsed.batch[0].waitMs)
+        assertEquals("take_photo", parsed.batch[1].action)
+    }
+
+    @Test
+    fun parseDecision_keepsSingleActionAndScrollBackwardCompatible() {
+        val scroll = AgentClient.parseDecision("""{"say":"Scrolling down","action":"scroll","direction":"up"}""")
+        assertEquals("scroll", scroll.action)
+        assertEquals("up", scroll.direction)
+        assertTrue(scroll.batch.isEmpty())
+    }
+
+    @Test
+    fun parseDecision_handlesSynonymKeysForToolAndApp() {
+        val d = AgentClient.parseDecision("""{"tool":"open_app","target":"camera","message":"Opening camera"}""")
+        assertEquals("open_app", d.action)
+        assertEquals("camera", d.app)
+        assertEquals("Opening camera", d.say)
+    }
+
+    @Test
+    fun discoverFreeModels_ranksGemma4AboveNemotronAndGemma3() {
+        val payload = """
+            {
+              "data": [
+                {"id": "nvidia/nemotron-3.5-super-vl:free", "name": "Nemotron VL", "pricing": {"prompt":"0","completion":"0"}, "architecture": {"input_modalities":["text","image"],"output_modalities":["text"]}},
+                {"id": "google/gemma-3-27b-it:free", "name": "Gemma 3 27B", "pricing": {"prompt":"0","completion":"0"}, "architecture": {"input_modalities":["text","image"],"output_modalities":["text"]}},
+                {"id": "google/gemma-4-26b-a4b-it:free", "name": "Gemma 4 26B", "pricing": {"prompt":"0","completion":"0"}, "architecture": {"input_modalities":["text","image"],"output_modalities":["text"]}}
+              ]
+            }
+        """.trimIndent()
+        val ranked = AgentClient.parseOpenRouterFreeModels(payload)
+        assertEquals(3, ranked.size)
+        assertEquals("google/gemma-4-26b-a4b-it:free", ranked[0].id)
+        assertTrue(ranked.indexOfFirst { it.id.contains("gemma-3") } < ranked.indexOfFirst { it.id.contains("nemotron") })
+    }
+
+    @Test
+    fun appMatcher_fuzzyMatchesEnglishAndPersianAndPackages() {
+        val apps = listOf(
+            LaunchableAppCandidate("Instagram", "com.instagram.android"),
+            LaunchableAppCandidate("Telegram", "org.telegram.messenger"),
+            LaunchableAppCandidate("Termux", "com.termux"),
+            LaunchableAppCandidate("Camera", "com.android.camera2")
+        )
+        assertEquals("org.telegram.messenger", AppMatcher.pickBestApp("tele", apps)?.packageName)
+        assertEquals("com.termux", AppMatcher.pickBestApp("com.termux", apps)?.packageName)
+        assertEquals("com.android.camera2", AppMatcher.pickBestApp("Camera", apps)?.packageName)
+        assertNull(AppMatcher.pickBestApp("nonexistent_app_xyz", apps))
+    }
+
+    @Test
+    fun wakeWordMatcher_detectsEnglishAndPersianWakeWords() {
+        assertEquals(WakeEventType.WAKE, WakeWordMatcher.parse("Jarvis").type)
+        assertEquals(WakeEventType.WAKE, WakeWordMatcher.parse("Hey Jarvis").type)
+        assertEquals(WakeEventType.WAKE, WakeWordMatcher.parse("جارویس").type)
+        assertEquals(WakeEventType.WAKE, WakeWordMatcher.parse("هی جارویس").type)
+        assertEquals(WakeEventType.NONE, WakeWordMatcher.parse("hello world").type)
+    }
+
+    @Test
+    fun wakeWordMatcher_extractsTrailingInlineCommands() {
+        val en = WakeWordMatcher.parse("Hey Jarvis, open camera")
+        assertEquals(WakeEventType.COMMAND, en.type)
+        assertEquals("open camera", en.trailingCommand)
+
+        val fa = WakeWordMatcher.parse("جارویس دوربین رو باز کن")
+        assertEquals(WakeEventType.COMMAND, fa.type)
+        assertEquals("دوربین رو باز کن", fa.trailingCommand)
+    }
+
+    @Test
+    fun wakeWordMatcher_detectsCloseWordsBeforeWakeWords() {
+        assertTrue(WakeWordMatcher.isCloseWord("Jarvis close"))
+        assertTrue(WakeWordMatcher.isCloseWord("Jarvis stop"))
+        assertTrue(WakeWordMatcher.isCloseWord("جارویس ببند"))
+        assertTrue(WakeWordMatcher.isCloseWord("خاموش شو"))
+        assertFalse(WakeWordMatcher.isWakeWord("Jarvis close"))
+    }
+
+    @Test
+    fun wakeWordMatcher_normalizesZwnjAndArabicForms() {
+        val res = WakeWordMatcher.parse("جارويس‌ببند")
+        assertEquals(WakeEventType.CLOSE, res.type)
+    }
+
+    @Test
+    fun safetyGuard_blocksPersianSensitiveActionsAndAllowsBenign() {
+        val payDecision = AgentDecision(say = "Paying", action = "tap_label", label = "پرداخت")
+        assertTrue(SafetyGuard.requiresConfirmationForDecision("بخر", payDecision))
+
+        val benign = AgentDecision(say = "Opening", action = "open_app", app = "camera")
+        assertFalse(SafetyGuard.requiresConfirmationForDecision("دوربین رو باز کن", benign))
     }
 }

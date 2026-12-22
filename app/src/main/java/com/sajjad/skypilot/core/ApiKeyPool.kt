@@ -22,7 +22,7 @@ enum class ApiProvider(val id: String, val displayName: String, val defaultBaseU
         id = "openrouter",
         displayName = "OpenRouter",
         defaultBaseUrl = "https://openrouter.ai/api/v1/chat/completions",
-        defaultModel = "google/gemini-2.0-flash-exp:free"
+        defaultModel = "google/gemma-4-26b-a4b-it:free"
     ),
     GROQ(
         id = "groq",
@@ -307,11 +307,6 @@ class ApiKeyPool(
         }
     }
 
-    /**
-     * Builds an ordered failover list of (key, modelId) pairs across BOTH saved keys
-     * and discovered free models. When [preferVision] is true, vision-capable models
-     * are prioritized first.
-     */
     fun getRoutingCandidates(preferVision: Boolean = false): List<KeyModelCandidate> {
         val chain = getRoutingChain()
         val candidates = mutableListOf<KeyModelCandidate>()
@@ -364,7 +359,7 @@ class ApiKeyPool(
         }
     }
 
-    fun recordFailure(id: String, httpCode: Int?, errorMessage: String) {
+    fun recordFailure(id: String, httpCode: Int?, errorMessage: String, latencyMs: Long = 0L) {
         val now = clock()
         val cooldownMs = when {
             httpCode == 429 -> 60_000L
@@ -377,10 +372,12 @@ class ApiKeyPool(
             val idx = entries.indexOfFirst { it.id == id }
             if (idx < 0) return
             val old = entries[idx]
+            val safeLatency = if (latencyMs > 0L) latencyMs else old.avgLatencyMs
             entries[idx] = old.copy(
+                avgLatencyMs = safeLatency,
                 failCount = old.failCount + 1,
                 cooldownUntilMs = now + cooldownMs,
-                lastError = errorMessage.take(120)
+                lastError = errorMessage.take(400)
             )
             persistLocked()
         }
@@ -447,7 +444,8 @@ class ApiKeyPool(
 
         fun isLikelyVisionModel(modelId: String): Boolean {
             val lower = modelId.lowercase()
-            return listOf("gemini", "vision", "vl", "gpt-4o", "claude-3", "pixtral", "llava").any { lower.contains(it) }
+            return listOf("gemini", "gemma-4", "vision", "qwen-vl", "vl", "gpt-4o", "claude-3", "pixtral", "llava")
+                .any { lower.contains(it) }
         }
 
         fun fromContext(context: Context): ApiKeyPool = ApiKeyPool(SharedPrefsKeyPoolStorage(context))

@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">SkyPilot</string>
-    <string name="accessibility_service_label">SkyPilot Screen Pilot</string>
-    <string name="accessibility_service_description">Allows SkyPilot to read screen structure and execute taps, swipes, and typing when you give it a command.</string>
-    <string name="notification_listener_label">SkyPilot Notification Buffer</string>
+    <string name="app_name">Jarvis</string>
+    <string name="accessibility_service_label">Jarvis Screen Agent</string>
+    <string name="accessibility_service_description">Lets Jarvis (جارویس) read the screen, tap, swipe, type, draw, and guide you safely.</string>
+    <string name="notification_listener_label">Jarvis Notification Reader</string>
+    <string name="tile_label">Jarvis</string>
 </resources>
