@@ -744,7 +744,7 @@ class MainActivity : ComponentActivity() {
                         .padding(horizontal = 12.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        text = if (wakeActive) "● Wake: "جارویس" ON" else "○ Wake: "جارویس" OFF",
+                        text = if (wakeActive) "● Wake: «جارویس» ON" else "○ Wake: «جارویس» OFF",
                         color = if (wakeActive) GreenOk else TextMuted,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold

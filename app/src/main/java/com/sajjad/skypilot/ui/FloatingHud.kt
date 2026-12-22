@@ -290,186 +290,6 @@ class GhostCursorView(context: Context) : View(context) {
     }
 
 
-    fun showFloatingBubble() {
-        if (!canDraw()) return
-        mainHandler.post {
-            if (bubbleView != null) return@post
-            val density = appContext.resources.displayMetrics.density
-            val screenW = appContext.resources.displayMetrics.widthPixels
-            val sizePx = (52 * density).toInt()
-            val marginPx = (10 * density).toInt()
-            bubbleOnLeftEdge = false
-            val params = WindowManager.LayoutParams(
-                sizePx,
-                sizePx,
-                overlayWindowType(),
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                x = screenW - sizePx - marginPx
-                y = (appContext.resources.displayMetrics.heightPixels * 0.44f).toInt()
-            }
-            val view = FloatingMicBubbleView(
-                context = appContext,
-                onTap = {
-                    hideCommandBarInternal()
-                    onTapSpeak()
-                },
-                onLongPress = { showCommandBar() },
-                onDragMove = { dx, dy ->
-                    bubbleParams?.let { p ->
-                        p.x = (p.x + dx).coerceIn(0, (screenW - sizePx).coerceAtLeast(0))
-                        p.y = (p.y + dy).coerceIn(0, (appContext.resources.displayMetrics.heightPixels - sizePx).coerceAtLeast(0))
-                        try {
-                            windowManager.updateViewLayout(bubbleView, p)
-                        } catch (_: Exception) {
-                        }
-                    }
-                },
-                onDragEnd = {
-                    bubbleParams?.let { p ->
-                        val midX = p.x + sizePx / 2
-                        bubbleOnLeftEdge = midX < screenW / 2
-                        p.x = if (bubbleOnLeftEdge) marginPx else screenW - sizePx - marginPx
-                        try {
-                            windowManager.updateViewLayout(bubbleView, p)
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-            )
-            try {
-                windowManager.addView(view, params)
-                bubbleView = view
-                bubbleParams = params
-            } catch (_: Exception) {
-                bubbleView = null
-                bubbleParams = null
-            }
-        }
-    }
-
-    fun showCommandBar() {
-        if (!canDraw()) return
-        mainHandler.post {
-            hideCommandBarInternal()
-            val density = appContext.resources.displayMetrics.density
-            val bg = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 22f * density
-                setColor(Color.parseColor("#F00B1221"))
-                setStroke((1.5f * density).toInt(), Color.parseColor("#FF22D3EE"))
-            }
-            val row = LinearLayout(appContext).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = bg
-                setPadding((12 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
-            }
-            val input = EditText(appContext).apply {
-                hint = "Ask Jarvis..."
-                setHintTextColor(Color.parseColor("#FF64748B"))
-                setTextColor(Color.parseColor("#FFF1F5F9"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                background = null
-                isSingleLine = true
-                imeOptions = EditorInfo.IME_ACTION_SEND
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val submit = {
-                val cmd = input.text?.toString()?.trim().orEmpty()
-                if (cmd.isNotEmpty()) {
-                    hideCommandBarInternal()
-                    onSubmitCommand(cmd)
-                }
-            }
-            input.setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
-                    submit()
-                    true
-                } else false
-            }
-            val sendBtn = buildChipButton("Go") { submit() }
-            val micBtn = buildChipButton("Mic") {
-                hideCommandBarInternal()
-                onTapSpeak()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = (6 * density).toInt() }
-            }
-            val closeBtn = TextView(appContext).apply {
-                text = "×"
-                setTextColor(Color.parseColor("#FF94A3B8"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                setPadding((8 * density).toInt(), 0, (4 * density).toInt(), 0)
-                setOnClickListener { hideCommandBarInternal() }
-            }
-
-            row.addView(input)
-            row.addView(sendBtn)
-            row.addView(micBtn)
-            row.addView(closeBtn)
-
-            val widthPx = (appContext.resources.displayMetrics.widthPixels - (28 * density).toInt())
-                .coerceAtMost((360 * density).toInt())
-            val params = WindowManager.LayoutParams(
-                widthPx,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                overlayWindowType(),
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = (88 * density).toInt()
-                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
-            }
-            try {
-                windowManager.addView(row, params)
-                commandBarView = row
-                input.requestFocus()
-            } catch (_: Exception) {
-                commandBarView = null
-            }
-        }
-    }
-
-    fun hideCommandBar() {
-        mainHandler.post { hideCommandBarInternal() }
-    }
-
-    private fun hideCommandBarInternal() {
-        commandBarView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
-        commandBarView = null
-    }
-
-    fun hideFloatingBubble() {
-        mainHandler.post { hideBubbleInternal() }
-    }
-
-    fun setBubbleListening(listening: Boolean) {
-        mainHandler.post { bubbleView?.setListening(listening) }
-    }
-
-    private fun hideBubbleInternal() {
-        bubbleView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
-        bubbleView = null
-        bubbleParams = null
-    }
-
     fun showHighlightRing(box: RectF, label: String, durationMs: Long = 3500L) {
         highlightBox = RectF(box)
         highlightLabel = label.trim()
@@ -894,7 +714,10 @@ class FloatingHudController(
         mainHandler.post {
             if (bubbleView != null) return@post
             val density = appContext.resources.displayMetrics.density
+            val screenW = appContext.resources.displayMetrics.widthPixels
             val sizePx = (52 * density).toInt()
+            val marginPx = (10 * density).toInt()
+            bubbleOnLeftEdge = false
             val params = WindowManager.LayoutParams(
                 sizePx,
                 sizePx,
@@ -903,17 +726,32 @@ class FloatingHudController(
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                x = (12 * density).toInt()
-                y = 0
+                gravity = Gravity.TOP or Gravity.START
+                x = screenW - sizePx - marginPx
+                y = (appContext.resources.displayMetrics.heightPixels * 0.44f).toInt()
             }
             val view = FloatingMicBubbleView(
                 context = appContext,
-                onTap = onTapSpeak,
+                onTap = {
+                    hideCommandBarInternal()
+                    onTapSpeak()
+                },
+                onLongPress = { showCommandBar() },
                 onDragMove = { dx, dy ->
                     bubbleParams?.let { p ->
-                        p.x -= dx
-                        p.y += dy
+                        p.x = (p.x + dx).coerceIn(0, (screenW - sizePx).coerceAtLeast(0))
+                        p.y = (p.y + dy).coerceIn(0, (appContext.resources.displayMetrics.heightPixels - sizePx).coerceAtLeast(0))
+                        try {
+                            windowManager.updateViewLayout(bubbleView, p)
+                        } catch (_: Exception) {
+                        }
+                    }
+                },
+                onDragEnd = {
+                    bubbleParams?.let { p ->
+                        val midX = p.x + sizePx / 2
+                        bubbleOnLeftEdge = midX < screenW / 2
+                        p.x = if (bubbleOnLeftEdge) marginPx else screenW - sizePx - marginPx
                         try {
                             windowManager.updateViewLayout(bubbleView, p)
                         } catch (_: Exception) {
@@ -930,6 +768,106 @@ class FloatingHudController(
                 bubbleParams = null
             }
         }
+    }
+
+    fun showCommandBar() {
+        if (!canDraw()) return
+        mainHandler.post {
+            hideCommandBarInternal()
+            val density = appContext.resources.displayMetrics.density
+            val bg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 22f * density
+                setColor(Color.parseColor("#F00B1221"))
+                setStroke((1.5f * density).toInt(), Color.parseColor("#FF22D3EE"))
+            }
+            val row = LinearLayout(appContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = bg
+                setPadding((12 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+            }
+            val input = EditText(appContext).apply {
+                hint = "Ask Jarvis..."
+                setHintTextColor(Color.parseColor("#FF64748B"))
+                setTextColor(Color.parseColor("#FFF1F5F9"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                background = null
+                isSingleLine = true
+                imeOptions = EditorInfo.IME_ACTION_SEND
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val submit = {
+                val cmd = input.text?.toString()?.trim().orEmpty()
+                if (cmd.isNotEmpty()) {
+                    hideCommandBarInternal()
+                    onSubmitCommand(cmd)
+                }
+            }
+            input.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+                    submit()
+                    true
+                } else false
+            }
+            val sendBtn = buildChipButton("Go") { submit() }
+            val micBtn = buildChipButton("Mic") {
+                hideCommandBarInternal()
+                onTapSpeak()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = (6 * density).toInt() }
+            }
+            val closeBtn = TextView(appContext).apply {
+                text = "×"
+                setTextColor(Color.parseColor("#FF94A3B8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                setPadding((8 * density).toInt(), 0, (4 * density).toInt(), 0)
+                setOnClickListener { hideCommandBarInternal() }
+            }
+
+            row.addView(input)
+            row.addView(sendBtn)
+            row.addView(micBtn)
+            row.addView(closeBtn)
+
+            val widthPx = (appContext.resources.displayMetrics.widthPixels - (28 * density).toInt())
+                .coerceAtMost((360 * density).toInt())
+            val params = WindowManager.LayoutParams(
+                widthPx,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayWindowType(),
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = (88 * density).toInt()
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+            }
+            try {
+                windowManager.addView(row, params)
+                commandBarView = row
+                input.requestFocus()
+            } catch (_: Exception) {
+                commandBarView = null
+            }
+        }
+    }
+
+    fun hideCommandBar() {
+        mainHandler.post { hideCommandBarInternal() }
+    }
+
+    private fun hideCommandBarInternal() {
+        commandBarView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        commandBarView = null
     }
 
     fun hideFloatingBubble() {
